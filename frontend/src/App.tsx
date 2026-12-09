@@ -1,0 +1,349 @@
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  Activity,
+  ArrowRight,
+  Globe2,
+  Network,
+  Rocket,
+  Route,
+  Server,
+  Settings,
+  Shield,
+  TrendingUp,
+} from "lucide-react";
+import { api } from "./api/client";
+import { SetupWizard } from "./components/SetupWizard";
+import { ToastProvider } from "./components/ToastProvider";
+import { Topbar } from "./components/Topbar";
+import { Connections } from "./pages/Connections";
+import { DnsManager } from "./pages/DnsManager";
+import { NodesManager } from "./pages/NodesManager";
+import { Overview } from "./pages/Overview";
+import { PublishHistory } from "./pages/PublishHistory";
+import { RulesWorkbench } from "./pages/RulesWorkbench";
+import { ScenesRegions } from "./pages/ScenesRegions";
+import { SystemSettings } from "./pages/SystemSettings";
+import { TrafficDashboard } from "./pages/TrafficDashboard";
+import type { NodesResponse, PolicyResponse, SetupStatusResponse, SystemStatus } from "./types";
+
+type TabId =
+  | "overview"
+  | "traffic"
+  | "connections"
+  | "dns"
+  | "rules"
+  | "scenes"
+  | "nodes"
+  | "publish"
+  | "settings";
+
+const NAV_ITEMS: { id: TabId; label: string; shortLabel: string; icon: React.ReactNode }[] = [
+  { id: "overview", label: "实时总览", shortLabel: "总览", icon: <Activity size={16} /> },
+  { id: "traffic", label: "流量大盘", shortLabel: "流量", icon: <TrendingUp size={16} /> },
+  { id: "connections", label: "实时连接", shortLabel: "连接", icon: <Network size={16} /> },
+  { id: "dns", label: "DNS 管理", shortLabel: "DNS", icon: <Shield size={16} /> },
+  { id: "rules", label: "路由规则工作台", shortLabel: "规则", icon: <Route size={16} /> },
+  { id: "scenes", label: "场景与地区", shortLabel: "场景", icon: <Globe2 size={16} /> },
+  { id: "nodes", label: "节点与订阅", shortLabel: "节点", icon: <Server size={16} /> },
+  { id: "publish", label: "预演与发布", shortLabel: "发布", icon: <Rocket size={16} /> },
+];
+
+export function App() {
+  const [tab, setTab] = useState<TabId>("overview");
+  const [dark, setDark] = useState<boolean>(() => {
+    const saved = localStorage.getItem("pp-theme");
+    if (saved === "dark" || saved === "light") return saved === "dark";
+    return window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false;
+  });
+
+  const [policyData, setPolicyData] = useState<PolicyResponse | null>(null);
+  const [nodesData, setNodesData] = useState<NodesResponse | null>(null);
+  const [status, setStatus] = useState<SystemStatus | null>(null);
+  const [setupStatus, setSetupStatus] = useState<SetupStatusResponse | null>(null);
+  const [showWizardManual, setShowWizardManual] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loadErr, setLoadErr] = useState("");
+  const [prefillDomain, setPrefillDomain] = useState<string | undefined>(undefined);
+  const [autoOpenVpsModal, setAutoOpenVpsModal] = useState(false);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+    localStorage.setItem("pp-theme", dark ? "dark" : "light");
+  }, [dark]);
+
+  const refreshAll = useCallback(async () => {
+    try {
+      const [p, n, s, setup] = await Promise.all([
+        api.getPolicy(),
+        api.listNodes(),
+        api.getStatus(),
+        api.getSetupStatus(),
+      ]);
+      setPolicyData(p);
+      setNodesData(n);
+      setStatus(s);
+      setSetupStatus(setup);
+      setLoadErr("");
+    } catch (ex) {
+      setLoadErr(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAll();
+  }, [refreshAll]);
+
+  const refreshNodesOnly = useCallback(async () => {
+    const [n, s] = await Promise.all([api.listNodes(), api.getStatus()]);
+    setNodesData(n);
+    setStatus(s);
+  }, []);
+
+  const handlePolicyUpdated = (next: PolicyResponse) => {
+    setPolicyData(next);
+    setStatus((prev) => (prev ? { ...prev, dirty: next.dirty, has_live: next.has_live } : prev));
+  };
+
+  const handleNodesUpdated = (next: NodesResponse) => {
+    setNodesData(next);
+    void api
+      .getStatus()
+      .then(setStatus)
+      .catch(() => {});
+  };
+
+  const jumpToRuleWithDomain = (domain: string) => {
+    setPrefillDomain(domain);
+    setTab("rules");
+  };
+
+  const dirty = status?.dirty ?? policyData?.dirty ?? false;
+  const hasLive = status?.has_live ?? policyData?.has_live ?? false;
+  const conflictCount = policyData?.conflicts?.length ?? 0;
+  const showDirtyBanner = dirty && tab !== "publish" && tab !== "settings";
+  const showWizard = !loading && !loadErr && (showWizardManual || Boolean(setupStatus?.needs_setup));
+
+  return (
+    <ToastProvider>
+    {showWizard ? (
+      <SetupWizard
+        reopenMode={showWizardManual && !setupStatus?.needs_setup}
+        onCompleted={async () => {
+          setShowWizardManual(false);
+          await refreshAll();
+        }}
+        onCancel={() => setShowWizardManual(false)}
+      />
+    ) : (
+    <div className="min-h-screen flex flex-col" style={{ background: "var(--bg)", color: "var(--text-primary)" }}>
+      <Topbar
+        dirty={dirty}
+        hasLive={hasLive}
+        liveShortSha={status?.live?.short_sha}
+        dark={dark}
+        hideQuickSearch={tab === "rules"}
+        onToggleTheme={() => setDark((d) => !d)}
+        onJumpQuickAdd={jumpToRuleWithDomain}
+        onGoPublish={() => setTab("publish")}
+        onGoSettings={() => setTab("settings")}
+      />
+
+      <div className="flex flex-1 min-h-0">
+        {/* Desktop Sidebar */}
+        <aside
+          className="hidden md:flex flex-col w-56 shrink-0 p-3 gap-1 sticky top-14 h-[calc(100vh-3.5rem)] overflow-y-auto self-start"
+          style={{ background: "var(--surface-1)", borderRight: "1px solid var(--border)" }}
+        >
+          {NAV_ITEMS.map((item) => {
+            const active = tab === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => setTab(item.id)}
+                className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] cursor-pointer text-left transition"
+                style={{
+                  background: active ? "var(--accent-soft)" : "transparent",
+                  color: active ? "var(--accent)" : "var(--text-secondary)",
+                  fontWeight: active ? 600 : 400,
+                }}
+              >
+                {item.icon}
+                <span className="flex-1">{item.label}</span>
+                {item.id === "rules" && conflictCount > 0 && (
+                  <span
+                    className="text-[11px] px-1.5 rounded-full font-semibold"
+                    style={{ background: "var(--warning)", color: "#3a2a00" }}
+                  >
+                    {conflictCount}
+                  </span>
+                )}
+                {item.id === "publish" && (dirty || !hasLive) && (
+                  <span className="w-2 h-2 rounded-full" style={{ background: "var(--warning)" }} />
+                )}
+              </button>
+            );
+          })}
+
+          <div className="mt-auto pt-3 space-y-2" style={{ borderTop: "1px solid var(--border)" }}>
+            <button
+              type="button"
+              onClick={() => setTab("settings")}
+              className="flex items-center gap-2.5 w-full px-3 py-2 rounded-lg text-[13px] cursor-pointer text-left transition"
+              style={{
+                background: tab === "settings" ? "var(--accent-soft)" : "transparent",
+                color: tab === "settings" ? "var(--accent)" : "var(--text-secondary)",
+                fontWeight: tab === "settings" ? 600 : 400,
+              }}
+            >
+              <Settings size={16} />
+              <span className="flex-1">系统设置</span>
+            </button>
+          </div>
+        </aside>
+
+        {/* Main View */}
+        <main
+          className={`flex-1 min-w-0 p-3.5 sm:p-4 md:p-7 overflow-y-auto ${
+            showDirtyBanner ? "pb-36 md:pb-20" : "pb-24 md:pb-12"
+          }`}
+        >
+          <div className="max-w-6xl mx-auto">
+            {loading ? (
+              <div className="pp-card p-8 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
+                正在加载代理控制与策略数据...
+              </div>
+            ) : loadErr ? (
+              <div
+                className="pp-card p-6 space-y-3"
+                style={{ borderColor: "var(--critical)", color: "var(--critical-ink)" }}
+              >
+                <div className="font-semibold">连接后端 API 失败</div>
+                <div className="text-xs mono">{loadErr}</div>
+                <button className="pp-btn" onClick={() => void refreshAll()}>
+                  重试
+                </button>
+              </div>
+            ) : (
+              <>
+                {tab === "overview" && (
+                  <Overview
+                    features={status?.features}
+                    onGoConnections={() => setTab("connections")}
+                    onGoScenes={() => setTab("scenes")}
+                    onGoDns={() => setTab("dns")}
+                    onGoSettings={() => setTab("settings")}
+                    onGoPublish={() => setTab("publish")}
+                    onGoVpsConfig={(openModal) => {
+                      if (openModal) setAutoOpenVpsModal(true);
+                      setTab("nodes");
+                    }}
+                  />
+                )}
+                {tab === "traffic" && (
+                  <TrafficDashboard
+                    features={status?.features}
+                    onAddRule={jumpToRuleWithDomain}
+                    onGoOverview={() => setTab("overview")}
+                  />
+                )}
+                {tab === "connections" && <Connections onAddRule={jumpToRuleWithDomain} />}
+                {tab === "dns" && <DnsManager onAddRule={jumpToRuleWithDomain} />}
+                {tab === "rules" && policyData && (
+                  <RulesWorkbench
+                    data={policyData}
+                    onUpdated={handlePolicyUpdated}
+                    initialDomain={prefillDomain}
+                    onClearPrefill={() => setPrefillDomain(undefined)}
+                  />
+                )}
+                {tab === "scenes" && policyData && nodesData && (
+                  <ScenesRegions
+                    policyData={policyData}
+                    nodesData={nodesData}
+                    onPolicyUpdated={handlePolicyUpdated}
+                    onRefreshNodes={refreshNodesOnly}
+                  />
+                )}
+                {tab === "nodes" && nodesData && (
+                  <NodesManager
+                    data={nodesData}
+                    features={status?.features}
+                    onUpdated={handleNodesUpdated}
+                    onRefreshNodes={refreshNodesOnly}
+                    autoOpenVpsModal={autoOpenVpsModal}
+                    onConsumedVpsModal={() => setAutoOpenVpsModal(false)}
+                  />
+                )}
+                {tab === "publish" && status && (
+                  <PublishHistory status={status} onRefreshAll={refreshAll} />
+                )}
+                {tab === "settings" && (
+                  <SystemSettings
+                    onSettingsChanged={refreshAll}
+                    onOpenWizard={() => setShowWizardManual(true)}
+                  />
+                )}
+              </>
+            )}
+          </div>
+        </main>
+      </div>
+
+      {/* Sticky Dirty-Draft Banner (shown whenever draft has unpublished edits outside Publish page) */}
+      {showDirtyBanner && (
+        <div
+          className="fixed bottom-16 left-3 right-3 md:bottom-5 md:left-auto md:right-6 z-20 flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl shadow-lg text-xs"
+          style={{
+            background: "var(--surface-1)",
+            border: "1px solid var(--warning)",
+            boxShadow: "0 8px 24px rgba(0,0,0,0.16)",
+          }}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: "var(--warning)" }} />
+            <span className="font-medium truncate">草稿有未发布改动</span>
+          </div>
+          <button
+            className="pp-btn pp-btn-primary !py-1.5 !px-3 text-xs shrink-0"
+            onClick={() => setTab("publish")}
+          >
+            去预演并发布 <ArrowRight size={13} />
+          </button>
+        </div>
+      )}
+
+      {/* Mobile Bottom Navigation */}
+      <nav
+        className="md:hidden fixed bottom-0 left-0 right-0 z-30 grid grid-cols-8 h-14"
+        style={{ background: "var(--surface-1)", borderTop: "1px solid var(--border)" }}
+      >
+        {NAV_ITEMS.map((item) => {
+          const active = tab === item.id;
+          return (
+            <button
+              key={item.id}
+              onClick={() => setTab(item.id)}
+              className="flex flex-col items-center justify-center gap-0.5 text-[10px] px-0.5 cursor-pointer relative"
+              style={{ color: active ? "var(--accent)" : "var(--text-secondary)", fontWeight: active ? 600 : 400 }}
+            >
+              {item.icon}
+              <span className="truncate max-w-full">{item.shortLabel}</span>
+              {item.id === "publish" && (dirty || !hasLive) && (
+                <span
+                  className="w-1.5 h-1.5 rounded-full absolute top-1.5 right-2"
+                  style={{ background: "var(--warning)" }}
+                />
+              )}
+            </button>
+          );
+        })}
+      </nav>
+    </div>
+    )}
+    </ToastProvider>
+  );
+}
+
+export default App;

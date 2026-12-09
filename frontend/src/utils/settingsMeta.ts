@@ -1,0 +1,114 @@
+import type { DeploymentMode, OverlayPreset, SettingSource } from "../types";
+
+export const DEPLOYMENT_MODE_OPTIONS: {
+  id: DeploymentMode;
+  title: string;
+  badge: string;
+  summary: string;
+  highlights: string[];
+}[] = [
+  {
+    id: "pbr_router",
+    title: "主路由 PBR + sing-box 网关",
+    badge: "推荐架构",
+    summary: "主路由策略路由（Exclude NAT）配合 OpenWrt / Linux sing-box 透明代理网关，完整保留终端真实源 IP。",
+    highlights: ["支持实时总览、流量归因与容器探针", "默认开启对称回程（PBR Return）体检"],
+  },
+  {
+    id: "side_router",
+    title: "传统旁路由 + sing-box 网关",
+    badge: "经典兼容",
+    summary: "局域网 DHCP 网关直接指向 OpenWrt / Linux sing-box 透明代理网关，无需主路由 PBR 与回程配置。",
+    highlights: ["支持实时总览、远程校验与一键重载", "默认跳过对称回程探测（可随时手动开启）"],
+  },
+  {
+    id: "client_only",
+    title: "仅多端订阅与外部订阅整合",
+    badge: "轻量模式",
+    summary: "不对接透明代理网关，专注融合外部订阅与自建节点，统一编译下发 sing-box、Mihomo 与 Surge 订阅。",
+    highlights: ["零网关依赖，开箱即用", "后续随时可在「系统设置」切换为网关模式"],
+  },
+];
+
+export const OVERLAY_PRESET_DEFAULTS: Record<
+  Exclude<OverlayPreset, "custom">,
+  {
+    label: string;
+    desc: string;
+    tproxy_port: number;
+    dns_port: number;
+    mixed_port: number;
+    clash_api_listen: string;
+    cache_file_path: string;
+  }
+> = {
+  openwrt_momo: {
+    label: "OpenWrt momo",
+    desc: "适配 OpenWrt / ImmortalWrt momo（sing-box 1.12.x），缓存路径 /etc/momo/run/cache.db",
+    tproxy_port: 7895,
+    dns_port: 1053,
+    mixed_port: 7890,
+    clash_api_listen: "0.0.0.0:9095",
+    cache_file_path: "/etc/momo/run/cache.db",
+  },
+  linux_singbox: {
+    label: "通用 Linux sing-box",
+    desc: "适配标准 OpenWrt / Debian / Ubuntu sing-box 服务，缓存路径 /var/lib/sing-box/cache.db",
+    tproxy_port: 7895,
+    dns_port: 1053,
+    mixed_port: 7890,
+    clash_api_listen: "0.0.0.0:9095",
+    cache_file_path: "/var/lib/sing-box/cache.db",
+  },
+};
+
+export const RELOAD_CMD_PRESETS: { label: string; value: string }[] = [
+  { label: "OpenWrt momo (/etc/init.d/momo restart)", value: "/etc/init.d/momo restart" },
+  { label: "OpenWrt 原生 sing-box (/etc/init.d/sing-box restart)", value: "/etc/init.d/sing-box restart" },
+  { label: "Linux systemd (systemctl restart sing-box)", value: "systemctl restart sing-box" },
+  { label: "自定义脚本 (/usr/local/bin/gateway-reload)", value: "/usr/local/bin/gateway-reload" },
+];
+
+export function extractHostFromUrl(rawUrl: string): string {
+  const s = (rawUrl || "").trim();
+  if (!s) return "";
+  try {
+    const parsed = new URL(s);
+    return parsed.hostname || "";
+  } catch {
+    return "";
+  }
+}
+
+export function isLoopbackUrl(rawUrl: string): boolean {
+  const host = extractHostFromUrl(rawUrl).toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+}
+
+export function sourceBadgeMeta(source?: SettingSource): { label: string; bg: string; fg: string } {
+  if (source === "panel") {
+    return { label: "面板设置", bg: "var(--accent-soft)", fg: "var(--accent)" };
+  }
+  if (source === "env") {
+    return { label: "环境变量", bg: "var(--warning-soft)", fg: "var(--warning-ink)" };
+  }
+  if (source === "overlay") {
+    return { label: "网关模板", bg: "var(--good-soft)", fg: "var(--good-ink)" };
+  }
+  return { label: "默认值", bg: "var(--chip)", fg: "var(--text-muted)" };
+}
+
+export async function copyToClipboard(text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    document.body.removeChild(ta);
+  }
+}

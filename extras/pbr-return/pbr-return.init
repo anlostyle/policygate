@@ -1,0 +1,15 @@
+#!/bin/sh /etc/rc.common
+START=96
+STOP=10
+
+start() {
+  /usr/sbin/pbr-return.sh start
+}
+
+stop() {
+  /usr/sbin/pbr-return.sh stop
+}
+
+reload() {
+  /usr/sbin/pbr-return.sh start
+}

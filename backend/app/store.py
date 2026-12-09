@@ -1,0 +1,674 @@
+"""Runtime storage for Policy Panel: DATA_DIR (draft policy, internal Git repo, atomic live/)
+and SECRETS_DIR (nodes.json, overlays, home-wg.json, tokens.json).
+
+Never touches any parent directory git repo: Git commands are pinned to DATA_DIR/.git.
+Never leaks raw secrets in masked getters.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+DEFAULT_STARTER_POLICY = """version: 1
+
+settings:
+  gh_proxy: ""
+
+regions:
+  probe_interval: 60s
+  list:
+    - { name: 🇭🇰 香港, filter: '(?i)港|HK|Hong\\s*Kong|HGC|HKT' }
+    - { name: 🇯🇵 日本, filter: '(?i)日|JP|Japan|Tokyo|Osaka|东京|大阪' }
+    - { name: 🇺🇲 美国, filter: '(?i)美|US|USA|States|America|洛杉矶|圣何塞|西雅图|纽约' }
+    - { name: 🇸🇬 新加坡, filter: '(?i)新|狮城|SG|Singapore' }
+    - { name: 🇹🇼 台湾, filter: '(?i)台|TW|Taiwan|台北|彰化' }
+  auto_interval: 10m
+  auto_tolerance: 100
+
+scenes:
+  - name: 🚀 默认代理
+    note: 日常与交互类流量，同时作为其他场景的回退分组
+    options: [🇭🇰 香港, 🇯🇵 日本, 🇺🇲 美国, 🇸🇬 新加坡, 🇹🇼 台湾, 🐸 手动选择, ♻️ 自动选择]
+  - name: 📺 流媒体
+    note: 视频类大流量服务
+    options: [🇭🇰 香港, 🇹🇼 台湾, 🇯🇵 日本, 🇸🇬 新加坡, 🇺🇲 美国, 🚀 默认代理, 🐸 手动选择]
+  - name: 🧠 AI
+    note: 出口地区需保持稳定，不放入自动测速组
+    options: [🇺🇲 美国, 🇯🇵 日本, 🇸🇬 新加坡, 🇹🇼 台湾, 🐸 手动选择]
+  - name: ⬇️ 下载
+    note: 游戏平台下载、系统更新与网盘同步
+    options: [DIRECT, 🚀 默认代理, 🐸 手动选择]
+  - name: 🍏 Apple
+    options: [DIRECT, 🚀 默认代理]
+  - name: 🐠 漏网之鱼
+    note: 未命中任何规则的兜底流量
+    options: [🚀 默认代理, DIRECT]
+
+routes:
+  - { tag: user-direct, domain_suffix: [speedtest.im], to: DIRECT }
+  - { geosite: category-ai-!cn, to: 🧠 AI }
+  - { geosite: google-gemini, to: 🧠 AI, surge: { list: Gemini } }
+  - { geosite: youtube, to: 📺 流媒体 }
+  - { geosite: netflix, to: 📺 流媒体 }
+  - { geosite: google, to: 🚀 默认代理 }
+  - { geosite: github, to: 🚀 默认代理 }
+  - { geosite: telegram, to: 🚀 默认代理 }
+  - { geosite: apple, to: 🍏 Apple }
+  - { geosite: geolocation-!cn, to: 🚀 默认代理 }
+  - { geosite: cn, to: DIRECT }
+
+final: 🐠 漏网之鱼
+
+dns:
+  servers:
+    local: { type: udp, server: 223.5.5.5 }
+    public: { type: https, server: dns.alidns.com, domain_resolver: local }
+    foreign: { type: https, server: 8.8.8.8, detour: 🚀 默认代理 }
+  rules:
+    - { clash_mode: direct, server: local }
+    - { clash_mode: global, server: foreign }
+    - { rule_set: [geosite-cn, geosite-apple], server: local }
+  final: foreign
+  strategy: ipv4_only
+  independent_cache: false
+  cache_capacity: 10240
+
+devices: {}
+"""
+
+
+def dump_policy_yaml(policy: dict[str, Any]) -> str:
+    """Serialize a policy mapping into PolicyGate's canonical block-style YAML."""
+    return yaml.safe_dump(
+        policy,
+        allow_unicode=True,
+        sort_keys=False,
+        width=120,
+        default_flow_style=False,
+    )
+
+
+def canonicalize_policy_yaml(raw_yaml: str) -> str | None:
+    """Return canonical block-style YAML if raw_yaml parses cleanly as a mapping, else None."""
+    try:
+        parsed = yaml.safe_load(raw_yaml)
+    except yaml.YAMLError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    dumped = dump_policy_yaml(parsed)
+    if yaml.safe_load(dumped) != parsed:
+        return None
+    return dumped
+
+
+def _atomic_write_text(path: Path, text: str, mode: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".tmp-{uuid.uuid4().hex[:8]}")
+    tmp.write_text(text, encoding="utf-8")
+    if mode is not None:
+        os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def _atomic_write_json(path: Path, data: Any, mode: int | None = None) -> None:
+    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=mode)
+
+
+class PolicyStore:
+    def __init__(self, data_dir: Path, secrets_dir: Path, legacy_sub_prefix: str = "") -> None:
+        self.data_dir = Path(data_dir).resolve()
+        self.secrets_dir = Path(secrets_dir).resolve()
+        self.env_legacy_prefix = legacy_sub_prefix.strip().strip("/")
+
+        self.policy_path = self.data_dir / "policy.yaml"
+        self.live_dir = self.data_dir / "live"
+        self.backups_dir = self.data_dir / "backups"
+
+        self.nodes_path = self.secrets_dir / "nodes.json"
+        self.subscriptions_path = self.secrets_dir / "subscriptions.json"
+        self.subscriptions_cache_dir = self.secrets_dir / "subscriptions_cache"
+        legacy_overlay = self.secrets_dir / "singbox-momo-overlay.json"
+        generic_overlay = self.secrets_dir / "singbox-overlay.json"
+        self.singbox_overlay_path = legacy_overlay if legacy_overlay.exists() else generic_overlay
+        self.client_overlay_path = self.secrets_dir / "client-overlay.json"
+        self.home_wg_path = self.secrets_dir / "home-wg.json"
+        self.tokens_path = self.secrets_dir / "tokens.json"
+
+        self._bootstrap()
+
+    def _bootstrap(self) -> None:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.secrets_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.secrets_dir, 0o700)
+        except OSError:
+            pass
+
+        is_first_init = not (self.data_dir / ".git").exists()
+        if not self.policy_path.exists():
+            starter = canonicalize_policy_yaml(DEFAULT_STARTER_POLICY) or DEFAULT_STARTER_POLICY
+            _atomic_write_text(self.policy_path, starter)
+        elif is_first_init:
+            # First-time bootstrap of a migrated hand-formatted policy.yaml (before git history exists):
+            # normalize draft and any pre-seeded live snapshot to canonical YAML so initial commits & diffs stay clean.
+            raw_draft = self.policy_path.read_text(encoding="utf-8")
+            canonical_draft = canonicalize_policy_yaml(raw_draft)
+            if canonical_draft is not None and canonical_draft != raw_draft:
+                _atomic_write_text(self.policy_path, canonical_draft)
+            live_policy_path = self.live_dir / "policy.yaml"
+            if live_policy_path.is_file():
+                raw_live = live_policy_path.read_text(encoding="utf-8")
+                canonical_live = canonicalize_policy_yaml(raw_live)
+                if canonical_live is not None and canonical_live != raw_live:
+                    _atomic_write_text(live_policy_path, canonical_live)
+        if not self.nodes_path.exists():
+            _atomic_write_json(self.nodes_path, {"nodes": []}, mode=0o600)
+        if not self.singbox_overlay_path.exists():
+            _atomic_write_json(self.singbox_overlay_path, {}, mode=0o600)
+        if not self.client_overlay_path.exists():
+            _atomic_write_json(self.client_overlay_path, {}, mode=0o600)
+        if not self.home_wg_path.exists():
+            _atomic_write_json(self.home_wg_path, {"devices": {}}, mode=0o600)
+        if not self.tokens_path.exists():
+            _atomic_write_json(
+                self.tokens_path,
+                {
+                    "tokens": [
+                        {
+                            "id": "default",
+                            "name": "默认订阅令牌",
+                            "token": secrets.token_urlsafe(24),
+                            "enabled": True,
+                            "created_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                    ],
+                    "legacy_prefix": "",
+                },
+                mode=0o600,
+            )
+
+        self.ensure_git()
+
+    # ---------------- Internal Git inside DATA_DIR ONLY ----------------
+
+    def _git_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        env["GIT_DIR"] = str(self.data_dir / ".git")
+        env["GIT_WORK_TREE"] = str(self.data_dir)
+        return env
+
+    def _git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(self.data_dir),
+            env=self._git_env(),
+            capture_output=True,
+            text=True,
+            check=check,
+        )
+
+    def ensure_git(self) -> None:
+        git_dir = self.data_dir / ".git"
+        gitignore = self.data_dir / ".gitignore"
+        required_ignores = [
+            "live/",
+            "live.tmp-*/",
+            "backups/",
+            "cache/",
+            "*.tmp-*",
+            "iptv_cache.m3u",
+            "iptv_cache.meta.json",
+            "traffic_stats.db*",
+            "device_aliases.json",
+        ]
+        if not gitignore.exists():
+            gitignore.write_text("\n".join(required_ignores) + "\n", encoding="utf-8")
+        else:
+            existing_lines = set(gitignore.read_text(encoding="utf-8").splitlines())
+            missing = [line for line in required_ignores if line not in existing_lines]
+            if missing:
+                with gitignore.open("a", encoding="utf-8") as f:
+                    if not gitignore.read_text(encoding="utf-8").endswith("\n"):
+                        f.write("\n")
+                    f.write("\n".join(missing) + "\n")
+        if not git_dir.exists():
+            subprocess.run(["git", "init"], cwd=str(self.data_dir), capture_output=True, text=True, check=True)
+            self._git("config", "user.name", "Policy Panel")
+            self._git("config", "user.email", "policy-panel@local")
+            self._git("add", "policy.yaml", ".gitignore")
+            self._git("commit", "-m", "Initial policy.yaml")
+
+    def git_commit_policy(self, message: str) -> str:
+        self.ensure_git()
+        self._git("add", "policy.yaml")
+        self._git("commit", "--allow-empty", "-m", message.strip() or "Publish routing policy")
+        return self._git("rev-parse", "HEAD").stdout.strip()
+
+    def git_log(self, limit: int = 30) -> list[dict[str, Any]]:
+        self.ensure_git()
+        fmt = "%H%x1f%h%x1f%aI%x1f%s"
+        res = self._git("log", f"-n{limit}", f"--format={fmt}", check=False)
+        if res.returncode != 0:
+            return []
+        live_manifest = self.load_live_manifest()
+        live_sha = (live_manifest or {}).get("commit_sha", "")
+        entries: list[dict[str, Any]] = []
+        for line in res.stdout.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\x1f", 3)
+            if len(parts) != 4:
+                continue
+            sha, short_sha, ts, msg = parts
+            entries.append({
+                "sha": sha,
+                "short_sha": short_sha,
+                "timestamp": ts,
+                "message": msg,
+                "is_live": bool(live_sha and sha == live_sha),
+            })
+        return entries
+
+    def git_show_policy(self, sha: str) -> str:
+        self.ensure_git()
+        # Validate sha characters strictly
+        if not sha or any(c not in "0123456789abcdefABCDEF" for c in sha):
+            raise ValueError("Invalid commit SHA")
+        res = self._git("show", f"{sha}:policy.yaml", check=False)
+        if res.returncode != 0:
+            raise FileNotFoundError(f"Commit {sha} not found")
+        return res.stdout
+
+    # ---------------- Draft Policy ----------------
+
+    def read_draft_yaml(self) -> str:
+        return self.policy_path.read_text(encoding="utf-8")
+
+    def read_draft_policy(self) -> dict[str, Any]:
+        data = yaml.safe_load(self.read_draft_yaml())
+        return data if isinstance(data, dict) else {}
+
+    def write_draft_yaml(self, raw_yaml: str) -> dict[str, Any]:
+        parsed = yaml.safe_load(raw_yaml)
+        if not isinstance(parsed, dict):
+            raise ValueError("policy.yaml 顶层必须是对象结构")
+        text = raw_yaml if raw_yaml.endswith("\n") else raw_yaml + "\n"
+        _atomic_write_text(self.policy_path, text)
+        return parsed
+
+    def write_draft_policy(self, policy: dict[str, Any]) -> str:
+        dumped = dump_policy_yaml(policy)
+        _atomic_write_text(self.policy_path, dumped)
+        return dumped
+
+    def reset_draft_to_live(self) -> bool:
+        live_yaml = self.read_live_yaml()
+        if live_yaml is None:
+            return False
+        _atomic_write_text(self.policy_path, live_yaml)
+        return True
+
+    # ---------------- Live Published Bundle ----------------
+
+    def has_live(self) -> bool:
+        return (self.live_dir / "manifest.json").is_file() and (self.live_dir / "rules.json").is_file()
+
+    def load_live_manifest(self) -> dict[str, Any] | None:
+        p = self.live_dir / "manifest.json"
+        if not p.is_file():
+            return None
+        return json.loads(p.read_text(encoding="utf-8"))
+
+    def read_live_yaml(self) -> str | None:
+        p = self.live_dir / "policy.yaml"
+        return p.read_text(encoding="utf-8") if p.is_file() else None
+
+    def read_live_rules(self) -> dict[str, Any] | None:
+        p = self.live_dir / "rules.json"
+        return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
+
+    def compute_nodes_fingerprint(self) -> str:
+        """SHA-256 fingerprint of enabled outbounds (one-way hash, never exposes secrets)."""
+        canonical = json.dumps(
+            self.get_enabled_outbounds(),
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(canonical).hexdigest()
+
+    def ensure_live_nodes_fingerprint(self) -> None:
+        """Backfill nodes_fingerprint into legacy live/manifest.json before first node edit."""
+        p = self.live_dir / "manifest.json"
+        if not p.is_file():
+            return
+        try:
+            manifest = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if isinstance(manifest, dict) and not manifest.get("nodes_fingerprint"):
+            manifest["nodes_fingerprint"] = self.compute_nodes_fingerprint()
+            _atomic_write_json(p, manifest)
+
+    def is_nodes_dirty(self) -> bool:
+        manifest = self.load_live_manifest()
+        if manifest is None:
+            return True
+        live_fp = manifest.get("nodes_fingerprint")
+        if not live_fp:
+            return False
+        return self.compute_nodes_fingerprint() != live_fp
+
+    def is_draft_dirty(self) -> bool:
+        live_yaml = self.read_live_yaml()
+        if live_yaml is None:
+            return True
+        if self.is_nodes_dirty():
+            return True
+        try:
+            draft_raw = self.read_draft_yaml()
+            draft_obj = yaml.safe_load(draft_raw)
+            live_obj = yaml.safe_load(live_yaml)
+            if isinstance(draft_obj, dict) and isinstance(live_obj, dict):
+                return dump_policy_yaml(draft_obj) != dump_policy_yaml(live_obj)
+            return draft_obj != live_obj or draft_raw.strip() != live_yaml.strip()
+        except Exception:
+            return True
+
+    def get_all_live_rendered(self, keys: list[str]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for key in keys:
+            if key in {"singbox", "clash", "surge"}:
+                content = self.get_live_rendered(key)
+            elif key.startswith("device:"):
+                _, dev_id, tgt = key.split(":", 2)
+                content = self.get_live_rendered(tgt, device=dev_id)
+            else:
+                content = None
+            if content is not None:
+                out[key] = content
+        return out
+
+    def get_live_rendered(self, target: str, device: str = "") -> str | None:
+        rendered_dir = self.live_dir / "rendered"
+        if not rendered_dir.is_dir():
+            return None
+        tgt = target.lower()
+        if device and tgt in {"clash", "surge"}:
+            ext = "yaml" if tgt == "clash" else "conf"
+            dev_file = rendered_dir / "devices" / f"{device.lower()}.{ext}"
+            if dev_file.is_file():
+                return dev_file.read_text(encoding="utf-8")
+        base_map = {
+            "singbox": rendered_dir / "singbox.json",
+            "clash": rendered_dir / "clash.yaml",
+            "surge": rendered_dir / "surge.conf",
+        }
+        p = base_map.get(tgt)
+        if p and p.is_file():
+            return p.read_text(encoding="utf-8")
+        return None
+
+    def publish_live_atomic(
+        self,
+        policy_yaml: str,
+        rules_json: dict[str, Any],
+        rendered: dict[str, str],
+        commit_message: str,
+    ) -> dict[str, Any]:
+        """Backup existing live/, commit policy.yaml in DATA_DIR git, and atomically swap live/."""
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        published_at = datetime.now(timezone.utc).isoformat()
+
+        # 1. Backup existing live/ if present
+        backup_name = ""
+        if self.live_dir.exists():
+            self.backups_dir.mkdir(parents=True, exist_ok=True)
+            backup_name = f"live-{ts}-{uuid.uuid4().hex[:6]}"
+            shutil.copytree(self.live_dir, self.backups_dir / backup_name)
+            # Prune old backups beyond 20
+            backups = sorted(self.backups_dir.iterdir(), key=lambda p: p.name)
+            for old in backups[:-20]:
+                shutil.rmtree(old, ignore_errors=True)
+
+        # 2. Git commit draft policy.yaml inside DATA_DIR
+        commit_sha = self.git_commit_policy(commit_message)
+
+        # 3. Stage complete new live directory
+        stage_dir = self.data_dir / f"live.tmp-{ts}-{uuid.uuid4().hex[:6]}"
+        (stage_dir / "rendered" / "devices").mkdir(parents=True, exist_ok=True)
+        (stage_dir / "policy.yaml").write_text(policy_yaml, encoding="utf-8")
+        (stage_dir / "rules.json").write_text(
+            json.dumps(rules_json, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+
+        sizes: dict[str, int] = {}
+        device_sizes: dict[str, int] = {}
+        for key, content in rendered.items():
+            raw_bytes = content.encode("utf-8")
+            if key == "singbox":
+                (stage_dir / "rendered" / "singbox.json").write_bytes(raw_bytes)
+                sizes["singbox"] = len(raw_bytes)
+            elif key == "clash":
+                (stage_dir / "rendered" / "clash.yaml").write_bytes(raw_bytes)
+                sizes["clash"] = len(raw_bytes)
+            elif key == "surge":
+                (stage_dir / "rendered" / "surge.conf").write_bytes(raw_bytes)
+                sizes["surge"] = len(raw_bytes)
+            elif key.startswith("device:"):
+                _, dev_id, tgt = key.split(":", 2)
+                ext = "yaml" if tgt == "clash" else "conf"
+                (stage_dir / "rendered" / "devices" / f"{dev_id}.{ext}").write_bytes(raw_bytes)
+                device_sizes[f"{dev_id}:{tgt}"] = len(raw_bytes)
+
+        manifest = {
+            "commit_sha": commit_sha,
+            "short_sha": commit_sha[:7],
+            "published_at": published_at,
+            "message": commit_message,
+            "backup": backup_name,
+            "nodes_fingerprint": self.compute_nodes_fingerprint(),
+            "sizes": sizes,
+            "device_sizes": device_sizes,
+        }
+        (stage_dir / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+
+        # 4. Atomic swap
+        old_live_tmp = self.data_dir / f"live.old-{uuid.uuid4().hex[:8]}"
+        if self.live_dir.exists():
+            os.replace(self.live_dir, old_live_tmp)
+        try:
+            os.replace(stage_dir, self.live_dir)
+        except Exception:
+            if old_live_tmp.exists() and not self.live_dir.exists():
+                os.replace(old_live_tmp, self.live_dir)
+            raise
+        finally:
+            if old_live_tmp.exists():
+                shutil.rmtree(old_live_tmp, ignore_errors=True)
+
+        return manifest
+
+    # ---------------- Secrets: Nodes, Overlays, WireGuard, Tokens ----------------
+
+    def load_nodes(self) -> list[dict[str, Any]]:
+        if not self.nodes_path.is_file():
+            return []
+        data = json.loads(self.nodes_path.read_text(encoding="utf-8"))
+        nodes = data.get("nodes", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        out: list[dict[str, Any]] = []
+        for n in nodes:
+            if isinstance(n, dict) and "outbound" in n:
+                if "tier" not in n:
+                    n["tier"] = "standard"
+                if "tags" not in n or not isinstance(n.get("tags"), list):
+                    n["tags"] = []
+                out.append(n)
+            elif isinstance(n, dict) and "tag" in n and "type" in n:
+                # Auto-upgrade raw outbound list
+                out.append({"id": uuid.uuid4().hex[:12], "enabled": True, "outbound": n, "note": "", "tier": "standard", "tags": []})
+        return out
+
+    def save_nodes(self, nodes: list[dict[str, Any]]) -> None:
+        # Capture pre-edit baseline fingerprint into legacy manifest if absent
+        self.ensure_live_nodes_fingerprint()
+        _atomic_write_json(self.nodes_path, {"nodes": nodes}, mode=0o600)
+
+    def load_all_node_records(self) -> list[dict[str, Any]]:
+        """Merge manual nodes + enabled external subscription cached nodes with deterministic tag deduplication."""
+        import copy
+        from .subscriptions import slugify_subscription_name
+
+        records: list[dict[str, Any]] = []
+        seen_tags: set[str] = set()
+
+        def _dedup_tag(raw_tag: str) -> str:
+            base = str(raw_tag or "").strip() or "node"
+            tag = base
+            if tag in seen_tags:
+                idx = 2
+                while f"{base} #{idx}" in seen_tags:
+                    idx += 1
+                tag = f"{base} #{idx}"
+            seen_tags.add(tag)
+            return tag
+
+        # 1. Manual nodes first (preserving exact order & enabled state)
+        for n in self.load_nodes():
+            rec = copy.deepcopy(n)
+            ob = rec.get("outbound") or {}
+            if rec.get("enabled", True):
+                ob["tag"] = _dedup_tag(ob.get("tag", ""))
+            rec["outbound"] = ob
+            rec["source"] = "manual"
+            records.append(rec)
+
+        # 2. Enabled external subscriptions cached outbounds
+        if self.subscriptions_path.is_file():
+            try:
+                sub_doc = json.loads(self.subscriptions_path.read_text(encoding="utf-8"))
+                subs = sub_doc.get("subscriptions", []) if isinstance(sub_doc, dict) else []
+            except Exception:
+                subs = []
+
+            for sub in subs:
+                if not isinstance(sub, dict) or not sub.get("id") or not sub.get("enabled", True):
+                    continue
+                sub_id = str(sub["id"])
+                safe_id = "".join(ch for ch in sub_id if ch.isalnum() or ch in {"_", "-"})
+                cache_file = self.subscriptions_cache_dir / f"{safe_id}.json"
+                if not cache_file.is_file():
+                    continue
+                try:
+                    cdata = json.loads(cache_file.read_text(encoding="utf-8"))
+                    obs = cdata.get("outbounds", []) if isinstance(cdata, dict) else (cdata if isinstance(cdata, list) else [])
+                except Exception:
+                    obs = []
+
+                sub_name = str(sub.get("name") or sub_id).strip()
+                slug = slugify_subscription_name(sub_name, sub_id)
+                tier = str(sub.get("tier") or "bulk").strip().lower()
+                if tier not in {"standard", "premium", "bulk"}:
+                    tier = "bulk"
+                sub_tags = [f"sub:{slug}"]
+                for t in sub.get("tags") or []:
+                    ts = str(t or "").strip()
+                    if ts and ts not in sub_tags:
+                        sub_tags.append(ts)
+
+                for idx, raw_ob in enumerate(obs):
+                    if not isinstance(raw_ob, dict):
+                        continue
+                    ob = copy.deepcopy(raw_ob)
+                    ob["tag"] = _dedup_tag(ob.get("tag", ""))
+                    records.append({
+                        "id": f"sub:{sub_id}:{idx}",
+                        "enabled": True,
+                        "outbound": ob,
+                        "note": f"订阅: {sub_name}",
+                        "tier": tier,
+                        "tags": list(sub_tags),
+                        "source": f"subscription:{sub_name}",
+                        "subscription_id": sub_id,
+                    })
+
+        return records
+
+    def get_enabled_outbounds(self) -> list[dict[str, Any]]:
+        return [r["outbound"] for r in self.load_all_node_records() if r.get("enabled", True)]
+
+    def load_singbox_overlay(self) -> dict[str, Any]:
+        if not self.singbox_overlay_path.is_file():
+            return {}
+        return json.loads(self.singbox_overlay_path.read_text(encoding="utf-8"))
+
+    def load_client_overlay(self) -> dict[str, Any]:
+        if not self.client_overlay_path.is_file():
+            return {}
+        return json.loads(self.client_overlay_path.read_text(encoding="utf-8"))
+
+    def load_home_wg(self) -> dict[str, Any]:
+        if not self.home_wg_path.is_file():
+            return {"devices": {}}
+        return json.loads(self.home_wg_path.read_text(encoding="utf-8"))
+
+    def load_tokens_raw(self) -> dict[str, Any]:
+        if not self.tokens_path.is_file():
+            return {"tokens": [], "legacy_prefix": ""}
+        return json.loads(self.tokens_path.read_text(encoding="utf-8"))
+
+    def save_tokens_raw(self, data: dict[str, Any]) -> None:
+        _atomic_write_json(self.tokens_path, data, mode=0o600)
+
+    def verify_sub_token(self, token: str) -> bool:
+        if not token:
+            return False
+        data = self.load_tokens_raw()
+        for entry in data.get("tokens") or []:
+            if entry.get("enabled", True) and entry.get("token"):
+                if hmac.compare_digest(str(entry["token"]), str(token)):
+                    return True
+        return False
+
+    def get_legacy_prefix(self) -> str:
+        if self.env_legacy_prefix:
+            return self.env_legacy_prefix
+        data = self.load_tokens_raw()
+        return str(data.get("legacy_prefix") or "").strip().strip("/")
+
+    def get_primary_token_masked(self) -> dict[str, Any]:
+        data = self.load_tokens_raw()
+        tokens = [t for t in (data.get("tokens") or []) if t.get("enabled", True)]
+        tok = tokens[0]["token"] if tokens else ""
+        masked = (tok[:4] + "••••••••" + tok[-4:]) if len(tok) >= 10 else ("••••••••" if tok else "")
+        legacy = self.get_legacy_prefix()
+        return {
+            "has_token": bool(tok),
+            "token_masked": masked,
+            "token_count": len(tokens),
+            "legacy_enabled": bool(legacy),
+            "legacy_prefix_masked": (legacy[:3] + "••••" + legacy[-3:]) if len(legacy) >= 8 else ("••••" if legacy else ""),
+        }
+
+    def get_primary_token_raw(self) -> dict[str, Any]:
+        data = self.load_tokens_raw()
+        tokens = [t for t in (data.get("tokens") or []) if t.get("enabled", True)]
+        tok = tokens[0]["token"] if tokens else ""
+        return {
+            "token": tok,
+            "legacy_prefix": self.get_legacy_prefix(),
+        }

@@ -1,0 +1,261 @@
+"""Publish preview/apply (SSE streaming), diff, status, and Git history/rollback routes."""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import StreamingResponse
+
+from ..compiler import compile_policy
+from ..models import PublishApplyRequest, PublishPreviewRequest, RollbackRequest
+from ..validator import compute_structured_diff, run_validation_pipeline
+
+router = APIRouter(tags=["publish"])
+
+
+def _sse_pack(event: str, data: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def build_features_flags(request: Request) -> dict[str, Any]:
+    store = request.app.state.store
+    settings = request.app.state.settings
+    rt = getattr(request.app.state, "runtime_settings", None)
+    iptv_svc = getattr(request.app.state, "iptv", None)
+    device_registry = getattr(request.app.state, "device_registry", None)
+    agh_client = getattr(request.app.state, "agh_client", None)
+    vps_monitor = getattr(request.app.state, "vps_monitor", None)
+    subscriptions_svc = getattr(request.app.state, "subscriptions", None)
+
+    home_wg = store.load_home_wg() or {}
+    home_wg_devices = home_wg.get("devices") if isinstance(home_wg, dict) else {}
+    vps_count = len(vps_monitor.list_monitors()) if vps_monitor is not None else 0
+
+    deployment_mode = rt.deployment_mode() if rt is not None else "pbr_router"
+    conn_agents_map = rt.conn_agents_dict() if rt is not None else settings.conn_agents_dict()
+    gateway_url = rt.gateway_api_url() if rt is not None else settings.effective_gateway_api_url()
+    router_ssh = rt.router_ssh() if rt is not None else settings.router_ssh
+    sub_base_url = rt.sub_base_url() if rt is not None else settings.sub_base_url
+    fetch_proxy = rt.sub_fetch_proxy() if rt is not None else (subscriptions_svc.fetch_proxy if subscriptions_svc else "")
+    setup_status = (
+        rt.get_setup_status(store=store, subscriptions_svc=subscriptions_svc, agh_client=agh_client)
+        if rt is not None
+        else {"setup_completed": True, "needs_setup": False}
+    )
+
+    return {
+        "deployment_mode": deployment_mode,
+        "iptv_enabled": bool(iptv_svc and iptv_svc.is_enabled),
+        "unifi_configured": bool(device_registry and device_registry.is_unifi_configured()),
+        "conn_agents_configured": bool(conn_agents_map),
+        "conn_agents_count": len(conn_agents_map),
+        "agh_configured": bool(agh_client and agh_client.is_configured()),
+        "vps_monitors_count": vps_count,
+        "home_wg_configured": bool(isinstance(home_wg_devices, dict) and len(home_wg_devices) > 0),
+        "gateway_configured": bool(gateway_url),
+        "ssh_configured": bool(router_ssh),
+        "sub_base_url": sub_base_url,
+        "fetch_proxy_configured": bool(fetch_proxy),
+        "setup_completed": bool(setup_status.get("setup_completed", False)),
+        "needs_setup": bool(setup_status.get("needs_setup", False)),
+    }
+
+
+@router.get("/api/features")
+def get_features(request: Request) -> dict[str, Any]:
+    return build_features_flags(request)
+
+
+@router.get("/api/status")
+def get_system_status(request: Request) -> dict[str, Any]:
+    store = request.app.state.store
+    settings = request.app.state.settings
+    rt = getattr(request.app.state, "runtime_settings", None)
+    gateway_driver = getattr(request.app.state, "gateway_driver", None)
+    manifest = store.load_live_manifest()
+    router_ssh = rt.router_ssh() if rt is not None else settings.router_ssh
+    deployment_mode = rt.deployment_mode() if rt is not None else "pbr_router"
+    return {
+        "dirty": store.is_draft_dirty(),
+        "has_live": store.has_live(),
+        "live": manifest,
+        "capabilities": {
+            "node": settings.has_node(),
+            "mihomo": settings.has_mihomo(),
+            "singbox": settings.has_singbox(),
+            "router_ssh_configured": bool(router_ssh) and deployment_mode != "client_only",
+        },
+        "gateway": gateway_driver.metadata() if gateway_driver else None,
+        "features": build_features_flags(request),
+    }
+
+
+@router.get("/api/publish/diff")
+def get_publish_diff(request: Request) -> dict[str, Any]:
+    store = request.app.state.store
+    draft_yaml = store.read_draft_yaml()
+    draft_policy = store.read_draft_policy()
+    compiled = compile_policy(draft_policy)
+    diff = compute_structured_diff(
+        draft_rules=compiled.rules_json,
+        draft_yaml=draft_yaml,
+        live_rules=store.read_live_rules(),
+        live_yaml=store.read_live_yaml(),
+        rendered_draft=None,
+        live_manifest=store.load_live_manifest(),
+        nodes_changed=store.is_nodes_dirty(),
+    )
+    return {
+        "dirty": store.is_draft_dirty(),
+        "compile_ok": compiled.ok,
+        "compile_errors": compiled.errors,
+        "compile_warnings": compiled.warnings,
+        "diff": diff,
+        "live": store.load_live_manifest(),
+    }
+
+
+@router.post("/api/publish/preview")
+async def publish_preview(payload: PublishPreviewRequest, request: Request) -> StreamingResponse:
+    store = request.app.state.store
+    renderer = request.app.state.renderer
+    settings = request.app.state.settings
+    gateway_driver = getattr(request.app.state, "gateway_driver", None)
+
+    async def _gen():
+        async for ev, data in run_validation_pipeline(
+            store,
+            renderer,
+            settings,
+            apply=False,
+            check_remote=payload.check_remote,
+            check_router=payload.check_router,
+            gateway_driver=gateway_driver,
+        ):
+            yield _sse_pack(ev, data)
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.post("/api/publish/apply")
+async def publish_apply(payload: PublishApplyRequest, request: Request) -> StreamingResponse:
+    store = request.app.state.store
+    renderer = request.app.state.renderer
+    settings = request.app.state.settings
+    gateway_driver = getattr(request.app.state, "gateway_driver", None)
+
+    async def _gen():
+        async for ev, data in run_validation_pipeline(
+            store,
+            renderer,
+            settings,
+            apply=True,
+            message=payload.message,
+            check_remote=payload.check_remote,
+            check_router=payload.check_router,
+            reload_momo=payload.reload_momo,
+            gateway_driver=gateway_driver,
+        ):
+            yield _sse_pack(ev, data)
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.get("/api/history")
+def list_history(request: Request) -> dict[str, Any]:
+    store = request.app.state.store
+    return {
+        "commits": store.git_log(limit=50),
+        "live": store.load_live_manifest(),
+    }
+
+
+@router.get("/api/history/{sha}")
+def get_history_commit(sha: str, request: Request) -> dict[str, Any]:
+    store = request.app.state.store
+    try:
+        policy_yaml = store.git_show_policy(sha)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    import yaml
+    parsed = yaml.safe_load(policy_yaml) or {}
+    compiled = compile_policy(parsed)
+    diff_vs_live = compute_structured_diff(
+        draft_rules=compiled.rules_json,
+        draft_yaml=policy_yaml,
+        live_rules=store.read_live_rules(),
+        live_yaml=store.read_live_yaml(),
+    )
+    return {
+        "sha": sha,
+        "policy_yaml": policy_yaml,
+        "diff_vs_live": diff_vs_live,
+    }
+
+
+@router.post("/api/history/{sha}/rollback")
+async def rollback_history(sha: str, payload: RollbackRequest, request: Request) -> dict[str, Any]:
+    store = request.app.state.store
+    renderer = request.app.state.renderer
+    settings = request.app.state.settings
+    gateway_driver = getattr(request.app.state, "gateway_driver", None)
+
+    try:
+        old_yaml = store.git_show_policy(sha)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    store.write_draft_yaml(old_yaml)
+
+    if not payload.auto_publish:
+        return {
+            "ok": True,
+            "published": False,
+            "restored_sha": sha,
+            "message": f"已将版本 {sha[:7]} 恢复到草稿区，请在「预演与发布」中校验并发布",
+        }
+
+    final_result: dict[str, Any] | None = None
+    async for ev, data in run_validation_pipeline(
+        store,
+        renderer,
+        settings,
+        apply=True,
+        message=f"Rollback to {sha[:7]}",
+        check_remote=False,
+        check_router=True,
+        reload_momo=payload.reload_momo,
+        gateway_driver=gateway_driver,
+    ):
+        if ev == "result":
+            final_result = data
+
+    if not final_result or not final_result.get("applied"):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "message": "回滚版本未通过校验，已恢复至草稿区但未发布",
+                "errors": (final_result or {}).get("errors", []),
+            },
+        )
+    return {
+        "ok": True,
+        "published": True,
+        "restored_sha": sha,
+        "new_commit_sha": final_result["commit_sha"],
+        "short_sha": final_result["short_sha"],
+    }

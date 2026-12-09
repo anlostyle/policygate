@@ -1,0 +1,272 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light;
+  --bg: #f6f6f4;
+  --surface-1: #ffffff;
+  --surface-2: #f1f1ee;
+  --border: #e2e2dd;
+  --text-primary: #191919;
+  --text-secondary: #666666;
+  --text-muted: #8a8a85;
+  --accent: #257de0;
+  --accent-soft: #e5f0fc;
+  --good: #0aac23;
+  --good-ink: #006c10;
+  --good-soft: rgba(10, 172, 35, 0.1);
+  --warning: #fbb315;
+  --warning-ink: #8a5a00;
+  --warning-soft: rgba(251, 179, 21, 0.14);
+  --critical: #dc3c3d;
+  --critical-ink: #b02a2b;
+  --critical-soft: rgba(220, 60, 61, 0.1);
+  --chip: #eef0f3;
+  --grid: #ececea;
+  --toast-ok-bg: #ecfdf5;
+  --toast-ok-border: #16a34a;
+  --toast-ok-text: #065f46;
+  --toast-ok-badge: #16a34a;
+  --toast-ok-badge-ink: #ffffff;
+  --toast-ok-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+  --toast-error-bg: #fef2f2;
+  --toast-error-border: #dc2626;
+  --toast-error-text: #991b1b;
+  --toast-error-badge: #dc2626;
+  --toast-error-badge-ink: #ffffff;
+  --toast-error-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+  --toast-warn-bg: #fffbeb;
+  --toast-warn-border: #d97706;
+  --toast-warn-text: #92400e;
+  --toast-warn-badge: #d97706;
+  --toast-warn-badge-ink: #ffffff;
+  --toast-warn-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+  --toast-info-bg: #eff6ff;
+  --toast-info-border: #2563eb;
+  --toast-info-text: #1e40af;
+  --toast-info-badge: #2563eb;
+  --toast-info-badge-ink: #ffffff;
+  --toast-info-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #111111;
+  --surface-1: #191919;
+  --surface-2: #222222;
+  --border: #2f2f2f;
+  --text-primary: #efefef;
+  --text-secondary: #9c9c9c;
+  --text-muted: #777777;
+  --accent: #338ced;
+  --accent-soft: #1b2a3b;
+  --good: #2ec247;
+  --good-ink: #4cc75f;
+  --good-soft: rgba(76, 199, 95, 0.12);
+  --warning: #fbb315;
+  --warning-ink: #fbb315;
+  --warning-soft: rgba(251, 179, 21, 0.14);
+  --critical: #dc3c3d;
+  --critical-ink: #eb6263;
+  --critical-soft: rgba(235, 98, 99, 0.14);
+  --chip: #2a2c30;
+  --grid: #2a2a2a;
+  --toast-ok-bg: rgba(13, 51, 33, 0.96);
+  --toast-ok-border: #22c55e;
+  --toast-ok-text: #ecfdf5;
+  --toast-ok-badge: #22c55e;
+  --toast-ok-badge-ink: #052e16;
+  --toast-ok-shadow: 0 14px 36px rgba(0, 0, 0, 0.68), 0 0 24px rgba(34, 197, 94, 0.22);
+  --toast-error-bg: rgba(59, 18, 25, 0.96);
+  --toast-error-border: #ef4444;
+  --toast-error-text: #fef2f2;
+  --toast-error-badge: #ef4444;
+  --toast-error-badge-ink: #ffffff;
+  --toast-error-shadow: 0 14px 36px rgba(0, 0, 0, 0.68), 0 0 24px rgba(239, 68, 68, 0.24);
+  --toast-warn-bg: rgba(56, 37, 10, 0.96);
+  --toast-warn-border: #f59e0b;
+  --toast-warn-text: #fffbeb;
+  --toast-warn-badge: #f59e0b;
+  --toast-warn-badge-ink: #451a03;
+  --toast-warn-shadow: 0 14px 36px rgba(0, 0, 0, 0.68), 0 0 24px rgba(245, 158, 11, 0.22);
+  --toast-info-bg: rgba(15, 39, 68, 0.96);
+  --toast-info-border: #3b82f6;
+  --toast-info-text: #eff6ff;
+  --toast-info-badge: #3b82f6;
+  --toast-info-badge-ink: #ffffff;
+  --toast-info-shadow: 0 14px 36px rgba(0, 0, 0, 0.68), 0 0 24px rgba(59, 130, 246, 0.24);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", Roboto, sans-serif;
+  background-color: var(--bg);
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+.pp-card {
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.pp-input {
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 13px;
+  outline: none;
+  transition: border-color 0.15s ease;
+}
+
+.pp-input:focus {
+  border-color: var(--accent);
+}
+
+.pp-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 13px;
+  padding: 6px 13px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-1);
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: background 0.15s ease, opacity 0.15s ease;
+  white-space: nowrap;
+}
+
+.pp-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+
+.pp-btn:disabled {
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--text-muted);
+  cursor: not-allowed;
+  opacity: 0.85;
+}
+
+.pp-btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.pp-btn-primary:hover:not(:disabled) {
+  background: var(--accent);
+  opacity: 0.92;
+}
+
+.pp-btn-primary:disabled {
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--text-muted);
+  font-weight: 500;
+  opacity: 0.9;
+}
+
+.pp-btn-danger {
+  border-color: var(--critical);
+  color: var(--critical-ink);
+}
+
+.pp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--chip);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.pp-chip-scene {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.pp-chip-region {
+  background: transparent;
+  border: 1px dashed var(--border);
+}
+
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@keyframes pp-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.pp-toast-enter {
+  animation: pp-toast-in 0.18s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.pp-toast {
+  border-width: 1.5px;
+  border-style: solid;
+}
+
+.pp-toast-ok {
+  background: var(--toast-ok-bg);
+  border-color: var(--toast-ok-border);
+  color: var(--toast-ok-text);
+  box-shadow: var(--toast-ok-shadow);
+  --toast-badge-bg: var(--toast-ok-badge);
+  --toast-badge-ink: var(--toast-ok-badge-ink);
+}
+
+.pp-toast-error {
+  background: var(--toast-error-bg);
+  border-color: var(--toast-error-border);
+  color: var(--toast-error-text);
+  box-shadow: var(--toast-error-shadow);
+  --toast-badge-bg: var(--toast-error-badge);
+  --toast-badge-ink: var(--toast-error-badge-ink);
+}
+
+.pp-toast-warn {
+  background: var(--toast-warn-bg);
+  border-color: var(--toast-warn-border);
+  color: var(--toast-warn-text);
+  box-shadow: var(--toast-warn-shadow);
+  --toast-badge-bg: var(--toast-warn-badge);
+  --toast-badge-ink: var(--toast-warn-badge-ink);
+}
+
+.pp-toast-info {
+  background: var(--toast-info-bg);
+  border-color: var(--toast-info-border);
+  color: var(--toast-info-text);
+  box-shadow: var(--toast-info-shadow);
+  --toast-badge-bg: var(--toast-info-badge);
+  --toast-badge-ink: var(--toast-info-badge-ink);
+}
+
+.pp-toast-badge {
+  background: var(--toast-badge-bg);
+  color: var(--toast-badge-ink);
+}

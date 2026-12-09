@@ -1,0 +1,598 @@
+"""Hot-reloadable runtime settings store backed by SECRETS_DIR/runtime_settings.json (0600).
+
+Precedence & Explicit-Clear Semantics:
+- If a key is present in `runtime_settings.json` (even if set to `""` or `[]`), the saved panel
+  value takes precedence over environment variables (allowing users to clear env-provided values).
+- If a key is absent (or `null` for tri-state booleans like `diag_pbr_probe_enabled`), fall back
+  to the corresponding environment variable in `Settings`, then to the built-in default.
+- Secrets (`gateway_api_secret`) are stored strictly in 0600 files and NEVER returned by GET APIs.
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+import uuid
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from .config import Settings
+
+VALID_DEPLOYMENT_MODES = ("pbr_router", "side_router", "client_only")
+DEFAULT_DEPLOYMENT_MODE = "pbr_router"
+DEFAULT_GATEWAY_RELOAD_CMD = "/etc/init.d/momo restart"
+DEFAULT_GATEWAY_LOCAL_CHECK_URL = "http://127.0.0.1:9095/version"
+DEFAULT_DIAG_DOMESTIC_DOMAIN = "www.baidu.com"
+DEFAULT_DIAG_OVERSEAS_DOMAIN = "www.google.com"
+
+_SSH_TARGET_RE = re.compile(
+    r"^(?:(?P<user>[A-Za-z0-9_][A-Za-z0-9._-]{0,63})@)?"
+    r"(?P<host>(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9][A-Za-z0-9.-]{0,252}))"
+    r"(?::(?P<port>[0-9]{1,5}))?$"
+)
+_SAFE_RELOAD_CMD_TOKEN_RE = re.compile(r"^[A-Za-z0-9_./:=+-]+$")
+_DANGEROUS_SHELL_CHARS = frozenset({";", "|", "&", "$", "`", "<", ">", "(", ")", "{", "}", "'", '"', "\\"})
+_DOMAIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+_AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+def has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def reject_control_chars(value: str, field_label: str) -> str:
+    if has_control_chars(value):
+        raise ValueError(f"{field_label}包含非法控制字符或换行符")
+    return value
+
+
+def validate_deployment_mode(value: str) -> str:
+    text = reject_control_chars(str(value or ""), "运行模式").strip().lower()
+    if text not in VALID_DEPLOYMENT_MODES:
+        raise ValueError(f"运行模式无效：{text!r}（仅支持 pbr_router / side_router / client_only）")
+    return text
+
+
+def validate_url_field(
+    value: str,
+    field_label: str,
+    *,
+    allow_empty: bool = True,
+    allow_socks: bool = False,
+    strip_trailing_slash: bool = True,
+) -> str:
+    raw = reject_control_chars(str(value or ""), field_label)
+    cleaned = raw.strip()
+    if not cleaned:
+        if allow_empty:
+            return ""
+        raise ValueError(f"{field_label}不能为空")
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError(f"{field_label}不能包含空白字符")
+    parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    allowed = {"http", "https"} | ({"socks5", "socks5h"} if allow_socks else set())
+    if scheme not in allowed:
+        hint = "http://、https://、socks5:// 或 socks5h://" if allow_socks else "http:// 或 https://"
+        raise ValueError(f"{field_label}仅支持 {hint} 协议")
+    if not parsed.hostname:
+        raise ValueError(f"{field_label}缺少有效主机名或 IP")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{field_label}端口号无效") from exc
+    return cleaned.rstrip("/") if strip_trailing_slash else cleaned
+
+
+def validate_router_ssh(value: str) -> str:
+    raw = reject_control_chars(str(value or ""), "网关 SSH 地址")
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError("网关 SSH 地址不能包含空白字符")
+    if any(ch in _DANGEROUS_SHELL_CHARS for ch in cleaned):
+        raise ValueError("网关 SSH 地址包含非法字符")
+    m = _SSH_TARGET_RE.match(cleaned)
+    if not m:
+        raise ValueError("网关 SSH 地址格式无效（示例：root@192.168.1.2 或 root@192.168.1.2:2222）")
+    port_str = m.group("port")
+    if port_str is not None:
+        port = int(port_str)
+        if not (1 <= port <= 65535):
+            raise ValueError("网关 SSH 端口必须在 1 到 65535 之间")
+    host = m.group("host")
+    if host.startswith("[") and host.endswith("]"):
+        try:
+            ipaddress.IPv6Address(host[1:-1])
+        except ValueError as exc:
+            raise ValueError("网关 SSH IPv6 地址格式无效") from exc
+    return cleaned
+
+
+def parse_router_ssh(target: str) -> tuple[str, int | None]:
+    """Parse validated `user@host[:port]` into `(user@host, port)` suitable for `ssh [-p port] user@host`."""
+    cleaned = (target or "").strip()
+    if not cleaned:
+        return "", None
+    m = _SSH_TARGET_RE.match(cleaned)
+    if not m:
+        return cleaned, None
+    user = m.group("user")
+    host = m.group("host")
+    port_str = m.group("port")
+    bare_host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    dest = f"{user}@{bare_host}" if user else bare_host
+    return dest, (int(port_str) if port_str else None)
+
+
+def extract_ssh_host_and_port(target: str) -> tuple[str, int]:
+    """Extract `(host, port)` from a validated SSH target for `ssh-keyscan` and `known_hosts` matching."""
+    cleaned = validate_router_ssh(target)
+    if not cleaned:
+        raise ValueError("网关 SSH 地址不能为空")
+    m = _SSH_TARGET_RE.match(cleaned)
+    assert m is not None
+    host = m.group("host")
+    bare_host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    port = int(m.group("port")) if m.group("port") else 22
+    return bare_host, port
+
+
+def validate_gateway_reload_cmd(value: str) -> str:
+    raw = reject_control_chars(str(value or ""), "网关重载命令")
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("网关重载命令不能为空")
+    if len(cleaned) > 256:
+        raise ValueError("网关重载命令长度不能超过 256 字符")
+    if any(ch in _DANGEROUS_SHELL_CHARS for ch in cleaned):
+        raise ValueError("网关重载命令包含不安全的 Shell 元字符")
+    tokens = cleaned.split()
+    if not tokens:
+        raise ValueError("网关重载命令不能为空")
+    if tokens[0].startswith("-"):
+        raise ValueError("网关重载命令首项不能以 '-' 开头")
+    for tok in tokens:
+        if not _SAFE_RELOAD_CMD_TOKEN_RE.match(tok):
+            raise ValueError(f"网关重载命令包含非法参数片段：{tok}")
+    return " ".join(tokens)
+
+
+def validate_conn_agents(items: Any) -> list[dict[str, str]]:
+    if not isinstance(items, list):
+        raise ValueError("容器探针列表必须是数组格式")
+    normalized: list[dict[str, str]] = []
+    seen_index: dict[str, int] = {}
+    for idx, entry in enumerate(items):
+        if not isinstance(entry, dict):
+            raise ValueError(f"第 {idx + 1} 项容器探针格式无效")
+        raw_name = entry.get("name") if entry.get("name") is not None else entry.get("ip", "")
+        name = reject_control_chars(str(raw_name or ""), "探针主机标识").strip()
+        if not name or not _AGENT_NAME_RE.match(name):
+            raise ValueError(f"第 {idx + 1} 项探针主机标识无效（示例：192.168.1.50）")
+        url = validate_url_field(str(entry.get("url") or ""), f"探针 {name} 地址", allow_empty=False)
+        item = {"name": name, "url": url}
+        if name in seen_index:
+            normalized[seen_index[name]] = item
+        else:
+            seen_index[name] = len(normalized)
+            normalized.append(item)
+    return normalized
+
+
+def validate_domain_field(value: str, field_label: str) -> str:
+    raw = reject_control_chars(str(value or ""), field_label)
+    cleaned = raw.strip().rstrip(".")
+    if not cleaned:
+        raise ValueError(f"{field_label}不能为空")
+    if any(ch.isspace() for ch in cleaned) or not _DOMAIN_RE.match(cleaned):
+        raise ValueError(f"{field_label}域名格式无效：{cleaned}")
+    return cleaned
+
+
+def validate_dns_server_field(value: str) -> str:
+    raw = reject_control_chars(str(value or ""), "DNS 探针地址")
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError("DNS 探针地址不能包含空白字符")
+    host = cleaned
+    if ":" in cleaned and not cleaned.startswith("["):
+        h_part, p_part = cleaned.rsplit(":", 1)
+        if not p_part.isdigit() or not (1 <= int(p_part) <= 65535):
+            raise ValueError("DNS 探针端口必须在 1 到 65535 之间")
+        host = h_part.strip()
+    if not host:
+        raise ValueError("DNS 探针主机地址无效")
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        if not _DOMAIN_RE.match(host):
+            raise ValueError(f"DNS 探针地址格式无效：{cleaned}")
+    return cleaned
+
+
+def _atomic_write_json_secret(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    tmp = path.with_suffix(path.suffix + f".tmp-{uuid.uuid4().hex[:8]}")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def _extract_overlay_clash_secret(store: Any) -> str:
+    if store is None:
+        return ""
+    try:
+        overlay = store.load_singbox_overlay() or {}
+        if isinstance(overlay, dict):
+            exp = overlay.get("experimental") or {}
+            if isinstance(exp, dict):
+                capi = exp.get("clash_api") or {}
+                if isinstance(capi, dict):
+                    return str(capi.get("secret") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+class RuntimeSettingsStore:
+    """Dynamic hot-reloadable runtime settings store with env fallback & explicit-clear semantics."""
+
+    def __init__(self, base_settings: Settings, store: Any = None) -> None:
+        self.base_settings = base_settings
+        self.store = store
+        self.secrets_dir = Path(base_settings.secrets_dir).resolve()
+        self.path = self.secrets_dir / "runtime_settings.json"
+
+    def load_panel_data(self) -> dict[str, Any]:
+        if not self.path.is_file():
+            return {}
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, dict) else {}
+        except Exception:
+            return {}
+
+    def save_panel_data(self, data: dict[str, Any]) -> None:
+        _atomic_write_json_secret(self.path, data)
+
+    def _has_env_override(self, env_key: str) -> bool:
+        return env_key in self.base_settings.env_overrides
+
+    # ---------------- Dynamic Field Resolvers ----------------
+
+    def setup_completed_raw(self) -> bool | None:
+        panel = self.load_panel_data()
+        if "setup_completed" in panel and isinstance(panel["setup_completed"], bool):
+            return panel["setup_completed"]
+        return None
+
+    def deployment_mode(self) -> str:
+        panel = self.load_panel_data()
+        if "deployment_mode" in panel:
+            val = str(panel["deployment_mode"] or "").strip().lower()
+            if val in VALID_DEPLOYMENT_MODES:
+                return val
+        return DEFAULT_DEPLOYMENT_MODE
+
+    def sub_base_url(self) -> str:
+        panel = self.load_panel_data()
+        if "sub_base_url" in panel:
+            return str(panel["sub_base_url"] or "").strip().rstrip("/")
+        return (self.base_settings.sub_base_url or "").strip().rstrip("/")
+
+    def gateway_api_url(self) -> str:
+        panel = self.load_panel_data()
+        if "gateway_api_url" in panel:
+            return str(panel["gateway_api_url"] or "").strip().rstrip("/")
+        return self.base_settings.effective_gateway_api_url()
+
+    def gateway_api_secret(self) -> str:
+        panel = self.load_panel_data()
+        if "gateway_api_secret" in panel:
+            return str(panel["gateway_api_secret"] or "")
+        return _extract_overlay_clash_secret(self.store)
+
+    def router_ssh(self) -> str:
+        panel = self.load_panel_data()
+        if "router_ssh" in panel:
+            return str(panel["router_ssh"] or "").strip()
+        return (self.base_settings.router_ssh or "").strip()
+
+    def gateway_reload_cmd(self) -> str:
+        panel = self.load_panel_data()
+        if "gateway_reload_cmd" in panel:
+            val = str(panel["gateway_reload_cmd"] or "").strip()
+            if val:
+                return val
+        env_val = (self.base_settings.gateway_reload_cmd or "").strip()
+        return env_val or DEFAULT_GATEWAY_RELOAD_CMD
+
+    def gateway_local_check_url(self) -> str:
+        panel = self.load_panel_data()
+        if "gateway_local_check_url" in panel:
+            val = str(panel["gateway_local_check_url"] or "").strip()
+            if val:
+                return val
+        env_val = (self.base_settings.gateway_local_check_url or "").strip()
+        return env_val or DEFAULT_GATEWAY_LOCAL_CHECK_URL
+
+    def sub_fetch_proxy(self) -> str:
+        panel = self.load_panel_data()
+        if "sub_fetch_proxy" in panel:
+            return str(panel["sub_fetch_proxy"] or "").strip()
+        return (self.base_settings.sub_fetch_proxy or "").strip()
+
+    def conn_agents(self) -> list[dict[str, str]]:
+        panel = self.load_panel_data()
+        if "conn_agents" in panel and isinstance(panel["conn_agents"], list):
+            out: list[dict[str, str]] = []
+            for item in panel["conn_agents"]:
+                if isinstance(item, dict):
+                    name = str(item.get("name") or item.get("ip") or "").strip()
+                    url = str(item.get("url") or "").strip().rstrip("/")
+                    if name and url:
+                        out.append({"name": name, "url": url})
+            return out
+        return [{"name": ip, "url": url} for ip, url in self.base_settings.conn_agents if ip and url]
+
+    def conn_agents_dict(self) -> dict[str, str]:
+        return {item["name"]: item["url"] for item in self.conn_agents()}
+
+    def diag_domestic_domain(self) -> str:
+        panel = self.load_panel_data()
+        if "diag_domestic_domain" in panel:
+            val = str(panel["diag_domestic_domain"] or "").strip()
+            if val:
+                return val
+        return (self.base_settings.diag_domestic_domain or DEFAULT_DIAG_DOMESTIC_DOMAIN).strip()
+
+    def diag_overseas_domain(self) -> str:
+        panel = self.load_panel_data()
+        if "diag_overseas_domain" in panel:
+            val = str(panel["diag_overseas_domain"] or "").strip()
+            if val:
+                return val
+        return (self.base_settings.diag_overseas_domain or DEFAULT_DIAG_OVERSEAS_DOMAIN).strip()
+
+    def diag_dns_server(self) -> str:
+        panel = self.load_panel_data()
+        if "diag_dns_server" in panel:
+            return str(panel["diag_dns_server"] or "").strip()
+        return (self.base_settings.diag_dns_server or "").strip()
+
+    def diag_pbr_probe_setting(self) -> bool | None:
+        """Tri-state value: True (force on), False (force off), None (auto based on deployment_mode & env)."""
+        panel = self.load_panel_data()
+        if "diag_pbr_probe_enabled" in panel:
+            val = panel["diag_pbr_probe_enabled"]
+            if isinstance(val, bool):
+                return val
+        return None
+
+    def effective_diag_pbr_probe_enabled(self) -> bool:
+        tri = self.diag_pbr_probe_setting()
+        if tri is not None:
+            return tri
+        return self.deployment_mode() == "pbr_router" and bool(self.base_settings.diag_pbr_probe_enabled)
+
+    # ---------------- Setup Detection & Sanitized Views ----------------
+
+    def get_setup_status(
+        self,
+        *,
+        store: Any | None = None,
+        subscriptions_svc: Any | None = None,
+        agh_client: Any | None = None,
+    ) -> dict[str, Any]:
+        st = store if store is not None else self.store
+        has_live_policy = (self.base_settings.data_dir / "live" / "policy.yaml").is_file()
+
+        enabled_nodes = 0
+        if st is not None:
+            try:
+                enabled_nodes = sum(1 for n in st.load_nodes() if n.get("enabled", True))
+            except Exception:
+                enabled_nodes = 0
+
+        subs_count = 0
+        if subscriptions_svc is not None:
+            try:
+                subs_count = len(subscriptions_svc.load_raw_subscriptions())
+            except Exception:
+                subs_count = 0
+        elif st is not None and getattr(st, "subscriptions_path", None) and st.subscriptions_path.is_file():
+            try:
+                sub_doc = json.loads(st.subscriptions_path.read_text(encoding="utf-8"))
+                subs = sub_doc.get("subscriptions", []) if isinstance(sub_doc, dict) else []
+                subs_count = len([x for x in subs if isinstance(x, dict) and x.get("id")])
+            except Exception:
+                subs_count = 0
+
+        has_nodes_or_subs = (enabled_nodes > 0) or (subs_count > 0)
+        has_gateway_env = bool(self.base_settings.effective_gateway_api_url())
+
+        raw_completed = self.setup_completed_raw()
+        auto_detected_existing = (raw_completed is not False) and (
+            has_live_policy or has_gateway_env or has_nodes_or_subs
+        )
+        setup_completed = bool(raw_completed is True)
+        needs_setup = (not setup_completed) and (not auto_detected_existing)
+
+        return {
+            "setup_completed": setup_completed,
+            "auto_detected_existing": auto_detected_existing,
+            "needs_setup": needs_setup,
+            "deployment_mode": self.deployment_mode(),
+            "has_live_policy": has_live_policy,
+            "has_nodes_or_subs": has_nodes_or_subs,
+            "gateway_configured": bool(self.gateway_api_url()),
+            "agh_configured": bool(agh_client and agh_client.is_configured()),
+            "ssh_configured": bool(self.router_ssh()),
+        }
+
+    def get_sanitized_settings(self) -> dict[str, Any]:
+        panel = self.load_panel_data()
+
+        def _src(key: str, has_env_val: bool) -> str:
+            if key in panel:
+                return "panel"
+            return "env" if has_env_val else "default"
+
+        secret_val = self.gateway_api_secret()
+        if "gateway_api_secret" in panel:
+            secret_source = "panel"
+        elif _extract_overlay_clash_secret(self.store):
+            secret_source = "overlay"
+        else:
+            secret_source = "default"
+
+        tri_pbr = self.diag_pbr_probe_setting()
+        if tri_pbr is not None:
+            pbr_source = "panel"
+        elif self._has_env_override("DIAG_PBR_PROBE_ENABLED") or (self.base_settings.diag_pbr_probe_enabled is False):
+            pbr_source = "env"
+        else:
+            pbr_source = "default"
+
+        sources = {
+            "deployment_mode": "panel" if "deployment_mode" in panel else "default",
+            "sub_base_url": _src("sub_base_url", bool(self.base_settings.sub_base_url)),
+            "gateway_api_url": _src("gateway_api_url", bool(self.base_settings.effective_gateway_api_url())),
+            "gateway_api_secret": secret_source,
+            "router_ssh": _src("router_ssh", bool(self.base_settings.router_ssh)),
+            "gateway_reload_cmd": _src(
+                "gateway_reload_cmd",
+                self._has_env_override("GATEWAY_RELOAD_CMD")
+                or (
+                    bool(self.base_settings.gateway_reload_cmd)
+                    and self.base_settings.gateway_reload_cmd != DEFAULT_GATEWAY_RELOAD_CMD
+                ),
+            ),
+            "gateway_local_check_url": _src(
+                "gateway_local_check_url",
+                self._has_env_override("GATEWAY_LOCAL_CHECK_URL")
+                or (
+                    bool(self.base_settings.gateway_local_check_url)
+                    and self.base_settings.gateway_local_check_url != DEFAULT_GATEWAY_LOCAL_CHECK_URL
+                ),
+            ),
+            "sub_fetch_proxy": _src("sub_fetch_proxy", bool(self.base_settings.sub_fetch_proxy)),
+            "conn_agents": _src("conn_agents", bool(self.base_settings.conn_agents)),
+            "diag_domestic_domain": _src(
+                "diag_domestic_domain",
+                self._has_env_override("DIAG_DOMESTIC_DOMAIN")
+                or (self.base_settings.diag_domestic_domain != DEFAULT_DIAG_DOMESTIC_DOMAIN),
+            ),
+            "diag_overseas_domain": _src(
+                "diag_overseas_domain",
+                self._has_env_override("DIAG_OVERSEAS_DOMAIN")
+                or (self.base_settings.diag_overseas_domain != DEFAULT_DIAG_OVERSEAS_DOMAIN),
+            ),
+            "diag_dns_server": _src("diag_dns_server", bool(self.base_settings.diag_dns_server)),
+            "diag_pbr_probe_enabled": pbr_source,
+        }
+
+        return {
+            "setup_completed": bool(self.setup_completed_raw() is True),
+            "deployment_mode": self.deployment_mode(),
+            "sub_base_url": self.sub_base_url(),
+            "gateway_api_url": self.gateway_api_url(),
+            "gateway_api_secret_set": bool(secret_val),
+            "router_ssh": self.router_ssh(),
+            "gateway_reload_cmd": self.gateway_reload_cmd(),
+            "gateway_local_check_url": self.gateway_local_check_url(),
+            "sub_fetch_proxy": self.sub_fetch_proxy(),
+            "conn_agents": self.conn_agents(),
+            "diag_domestic_domain": self.diag_domestic_domain(),
+            "diag_overseas_domain": self.diag_overseas_domain(),
+            "diag_dns_server": self.diag_dns_server(),
+            "diag_pbr_probe_enabled": tri_pbr,
+            "effective_diag_pbr_probe_enabled": self.effective_diag_pbr_probe_enabled(),
+            "sources": sources,
+        }
+
+    def update(self, patch: dict[str, Any]) -> dict[str, Any]:
+        """Validate and atomically merge a partial settings update into runtime_settings.json."""
+        panel = self.load_panel_data()
+
+        if "setup_completed" in patch and patch["setup_completed"] is not None:
+            panel["setup_completed"] = bool(patch["setup_completed"])
+
+        if "deployment_mode" in patch and patch["deployment_mode"] is not None:
+            panel["deployment_mode"] = validate_deployment_mode(patch["deployment_mode"])
+
+        if "sub_base_url" in patch and patch["sub_base_url"] is not None:
+            panel["sub_base_url"] = validate_url_field(patch["sub_base_url"], "面板对外访问地址 (SUB_BASE_URL)")
+
+        if "gateway_api_url" in patch and patch["gateway_api_url"] is not None:
+            panel["gateway_api_url"] = validate_url_field(patch["gateway_api_url"], "网关 Clash API 地址")
+
+        if patch.get("clear_gateway_api_secret"):
+            panel["gateway_api_secret"] = ""
+        elif "gateway_api_secret" in patch and patch["gateway_api_secret"] is not None:
+            sec = reject_control_chars(str(patch["gateway_api_secret"]), "网关 Clash API 密钥")
+            # Non-empty sets secret; explicit empty string preserves unless clear_gateway_api_secret=True
+            if sec != "":
+                panel["gateway_api_secret"] = sec
+
+        if "router_ssh" in patch and patch["router_ssh"] is not None:
+            panel["router_ssh"] = validate_router_ssh(patch["router_ssh"])
+
+        if "gateway_reload_cmd" in patch and patch["gateway_reload_cmd"] is not None:
+            panel["gateway_reload_cmd"] = validate_gateway_reload_cmd(patch["gateway_reload_cmd"])
+
+        if "gateway_local_check_url" in patch and patch["gateway_local_check_url"] is not None:
+            panel["gateway_local_check_url"] = validate_url_field(
+                patch["gateway_local_check_url"],
+                "网关本地健康检查地址",
+                allow_empty=False,
+                strip_trailing_slash=False,
+            )
+
+        if "sub_fetch_proxy" in patch and patch["sub_fetch_proxy"] is not None:
+            panel["sub_fetch_proxy"] = validate_url_field(
+                patch["sub_fetch_proxy"],
+                "外部订阅拉取代理",
+                allow_empty=True,
+                allow_socks=True,
+                strip_trailing_slash=False,
+            )
+
+        if "conn_agents" in patch and patch["conn_agents"] is not None:
+            panel["conn_agents"] = validate_conn_agents(patch["conn_agents"])
+
+        if "diag_domestic_domain" in patch and patch["diag_domestic_domain"] is not None:
+            panel["diag_domestic_domain"] = validate_domain_field(patch["diag_domestic_domain"], "国内对照域名")
+
+        if "diag_overseas_domain" in patch and patch["diag_overseas_domain"] is not None:
+            panel["diag_overseas_domain"] = validate_domain_field(patch["diag_overseas_domain"], "海外对照域名")
+
+        if "diag_dns_server" in patch and patch["diag_dns_server"] is not None:
+            panel["diag_dns_server"] = validate_dns_server_field(patch["diag_dns_server"])
+
+        if "diag_pbr_probe_enabled" in patch:
+            val = patch["diag_pbr_probe_enabled"]
+            if val is None:
+                panel["diag_pbr_probe_enabled"] = None
+            else:
+                panel["diag_pbr_probe_enabled"] = bool(val)
+
+        self.save_panel_data(panel)
+        return self.get_sanitized_settings()
+
+    def set_gateway_api_secret_direct(self, secret: str) -> None:
+        """Directly persist gateway_api_secret (including explicit empty string '') when syncing from overlay."""
+        sec = reject_control_chars(str(secret or ""), "网关 Clash API 密钥")
+        panel = self.load_panel_data()
+        panel["gateway_api_secret"] = sec
+        self.save_panel_data(panel)

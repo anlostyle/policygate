@@ -1,0 +1,16 @@
+backend/.venv
+backend/.pytest_cache
+backend/__pycache__
+backend/**/__pycache__
+frontend/node_modules
+frontend/dist
+data
+secrets
+extras
+docs
+examples
+sandbox
+.git
+.env
+*.pyc
+.DS_Store

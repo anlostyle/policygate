@@ -1,0 +1,37 @@
+import React from "react";
+import { X } from "lucide-react";
+
+interface ModalProps {
+  open: boolean;
+  title: string;
+  onClose: () => void;
+  children: React.ReactNode;
+  maxWidth?: string;
+}
+
+export function Modal({ open, title, onClose, children, maxWidth = "max-w-xl" }: ModalProps) {
+  if (!open) return null;
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      style={{ background: "rgba(0, 0, 0, 0.45)" }}
+      onClick={onClose}
+    >
+      <div
+        className={`pp-card w-full ${maxWidth} max-h-[90vh] flex flex-col shadow-xl`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div
+          className="flex items-center justify-between px-5 py-3.5"
+          style={{ borderBottom: "1px solid var(--border)" }}
+        >
+          <h3 className="font-semibold text-[15px] m-0">{title}</h3>
+          <button className="pp-btn !p-1.5" onClick={onClose} aria-label="关闭">
+            <X size={16} />
+          </button>
+        </div>
+        <div className="p-5 overflow-y-auto">{children}</div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,120 @@
+name: policygate-sandbox
+
+services:
+  sandbox-mock-services:
+    build:
+      context: ./mock-services
+    image: policygate-sandbox-mock-services:local
+    container_name: sandbox-mock-services
+    restart: unless-stopped
+    volumes:
+      - ./.runtime/tls/gstatic.crt:/sandbox-tls/gstatic.crt:ro
+      - ./.runtime/tls/gstatic.key:/sandbox-tls/gstatic.key:ro
+    networks:
+      sandbox_lan:
+        ipv4_address: 172.28.10.60
+
+  sandbox-mock-proxy:
+    build:
+      context: ./mock-proxy
+    image: policygate-sandbox-mock-proxy:local
+    container_name: sandbox-mock-proxy
+    restart: unless-stopped
+    depends_on:
+      - sandbox-mock-services
+    networks:
+      sandbox_lan:
+        ipv4_address: 172.28.10.61
+
+  sandbox-gateway:
+    build:
+      context: ./gateway
+    image: policygate-sandbox-gateway:local
+    container_name: sandbox-gateway
+    restart: unless-stopped
+    depends_on:
+      - sandbox-mock-services
+      - sandbox-mock-proxy
+    environment:
+      SANDBOX_MODE: "${SANDBOX_MODE:-lite}"
+      POLICYGATE_SUB_URL: "http://172.28.10.50:8080/sub?token=sandbox-local-sub-token&target=singbox"
+    volumes:
+      - ./.runtime/ssh/authorized_keys:/sandbox-ssh/authorized_keys:ro
+      - ./.runtime/tls/ca.crt:/sandbox-tls/ca.crt:ro
+    networks:
+      sandbox_lan:
+        ipv4_address: 172.28.10.2
+
+  sandbox-agh:
+    image: adguard/adguardhome:v0.107.75
+    container_name: sandbox-agh
+    restart: unless-stopped
+    depends_on:
+      - sandbox-gateway
+      - sandbox-mock-services
+    volumes:
+      - ./.runtime/agh/conf:/opt/adguardhome/conf
+      - ./.runtime/agh/work:/opt/adguardhome/work
+    networks:
+      sandbox_lan:
+        ipv4_address: 172.28.10.3
+
+  sandbox-policygate:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: policygate-sandbox-panel:local
+    container_name: sandbox-policygate
+    restart: unless-stopped
+    depends_on:
+      - sandbox-gateway
+      - sandbox-agh
+      - sandbox-mock-services
+    ports:
+      - "127.0.0.1:${SANDBOX_PORT:-18080}:8080"
+    environment:
+      DATA_DIR: /data
+      SECRETS_DIR: /secrets
+      TZ: "${TZ:-Asia/Shanghai}"
+      SUB_BASE_URL: "http://172.28.10.50:8080"
+      GATEWAY_DRIVER: "legacy_ssh"
+      GATEWAY_API_URL: "http://172.28.10.2:9095"
+      ROUTER_SSH: "root@172.28.10.2"
+      GATEWAY_RELOAD_CMD: "/usr/local/bin/gateway-reload"
+      GATEWAY_LOCAL_CHECK_URL: "http://127.0.0.1:9095/version"
+      SUB_FETCH_PROXY: "http://172.28.10.2:7890"
+      CONN_AGENTS: "172.28.10.50=http://172.28.10.60:9105"
+      DIAG_DOMESTIC_DOMAIN: "domestic.sandbox.test"
+      DIAG_OVERSEAS_DOMAIN: "overseas.sandbox.test"
+      DIAG_DNS_SERVER: "172.28.10.3:53"
+      DIAG_PBR_PROBE_ENABLED: "${DIAG_PBR_PROBE_ENABLED:-0}"
+      AUTO_WARMUP_RULESETS: "0"
+      RULESET_AUTO_REFRESH: "0"
+      VPS_AUTO_REFRESH: "0"
+      SUB_AUTO_REFRESH: "0"
+      TRAFFIC_COLLECTOR_ENABLED: "1"
+    volumes:
+      - ./.runtime/policygate/data:/data
+      - ./.runtime/policygate/secrets:/secrets
+      - ./.runtime/ssh:/sandbox-ssh:ro
+    command:
+      - sh
+      - -c
+      - >-
+        mkdir -p /root/.ssh && chmod 700 /root/.ssh &&
+        cp /sandbox-ssh/id_ed25519 /root/.ssh/id_ed25519 &&
+        cp /sandbox-ssh/config /root/.ssh/config &&
+        chmod 600 /root/.ssh/id_ed25519 /root/.ssh/config &&
+        exec uvicorn app.main:app --host 0.0.0.0 --port 8080
+    networks:
+      sandbox_lan:
+        ipv4_address: 172.28.10.50
+
+networks:
+  sandbox_lan:
+    name: policygate_sandbox_lan
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.10.0/24
+          gateway: 172.28.10.1

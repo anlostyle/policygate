@@ -1,0 +1,70 @@
+services:
+  sandbox-gateway:
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    sysctls:
+      net.ipv4.ip_forward: "1"
+      net.ipv4.conf.all.rp_filter: "0"
+      net.ipv4.conf.default.rp_filter: "0"
+    environment:
+      SANDBOX_MODE: "full"
+    networks:
+      sandbox_lan:
+        ipv4_address: 172.28.10.2
+      sandbox_transit:
+        ipv4_address: 172.28.90.2
+
+  sandbox-policygate:
+    environment:
+      DIAG_PBR_PROBE_ENABLED: "1"
+
+  sandbox-router:
+    profiles: ["full"]
+    build:
+      context: ./router
+    image: policygate-sandbox-router:local
+    container_name: sandbox-router
+    restart: unless-stopped
+    depends_on:
+      - sandbox-gateway
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    sysctls:
+      net.ipv4.ip_forward: "1"
+      net.ipv4.conf.all.rp_filter: "0"
+      net.ipv4.conf.default.rp_filter: "0"
+      net.ipv4.conf.all.send_redirects: "0"
+    networks:
+      sandbox_lan:
+        ipv4_address: 172.28.10.254
+      sandbox_transit:
+        ipv4_address: 172.28.90.254
+
+  sandbox-client:
+    profiles: ["full"]
+    build:
+      context: ./client
+    image: policygate-sandbox-client:local
+    container_name: sandbox-client
+    restart: unless-stopped
+    depends_on:
+      - sandbox-router
+      - sandbox-agh
+    cap_add:
+      - NET_ADMIN
+    dns:
+      - 172.28.10.3
+    networks:
+      sandbox_lan:
+        ipv4_address: 172.28.10.88
+
+networks:
+  sandbox_transit:
+    name: policygate_sandbox_transit
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.90.0/24
+          gateway: 172.28.90.1

@@ -1,0 +1,101 @@
+version: 1
+settings:
+  gh_proxy: ''
+regions:
+  probe_interval: 60s
+  list:
+  - name: 🇭🇰 香港
+    filter: (?i)港|HK|Hong\s*Kong
+  - name: 🇯🇵 日本
+    filter: (?i)日|JP|Japan|Tokyo
+  - name: 🇺🇲 美国
+    filter: (?i)美|US|USA|America
+  - name: 🇸🇬 新加坡
+    filter: (?i)新|SG|Singapore
+  - name: 🇹🇼 台湾
+    filter: (?i)台|TW|Taiwan
+  auto_interval: 10m
+  auto_tolerance: 100
+scenes:
+- name: 🚀 默认代理
+  note: Sandbox default proxy scene
+  options:
+  - 🇭🇰 香港
+  - 🇯🇵 日本
+  - 🇺🇲 美国
+  - 🇸🇬 新加坡
+  - 🇹🇼 台湾
+  - 🐸 手动选择
+  - ♻️ 自动选择
+- name: 📺 流媒体
+  note: Sandbox media scene
+  options:
+  - 🇭🇰 香港
+  - 🇹🇼 台湾
+  - 🇯🇵 日本
+  - 🇸🇬 新加坡
+  - 🇺🇲 美国
+  - 🚀 默认代理
+  - 🐸 手动选择
+- name: 🧠 AI
+  note: Sandbox AI scene
+  options:
+  - 🇺🇲 美国
+  - 🇯🇵 日本
+  - 🇸🇬 新加坡
+  - 🇹🇼 台湾
+  - 🐸 手动选择
+- name: 🐠 漏网之鱼
+  note: Sandbox fallback scene
+  options:
+  - 🚀 默认代理
+  - DIRECT
+routes:
+- tag: sandbox-direct
+  domain_suffix:
+  - domestic.sandbox.test
+  - local.sandbox.test
+  to: DIRECT
+- tag: sandbox-ai
+  domain_suffix:
+  - ai.sandbox.test
+  to: 🧠 AI
+- tag: sandbox-media
+  domain_suffix:
+  - media.sandbox.test
+  to: 📺 流媒体
+- tag: sandbox-overseas
+  domain_suffix:
+  - overseas.sandbox.test
+  - echo.sandbox.test
+  - gstatic.com
+  to: 🚀 默认代理
+final: 🐠 漏网之鱼
+dns:
+  servers:
+    local:
+      type: udp
+      server: 172.28.10.60
+      server_port: 5353
+    public:
+      type: udp
+      server: 172.28.10.60
+      server_port: 5353
+    foreign:
+      type: udp
+      server: 172.28.10.60
+      server_port: 5353
+      detour: 🚀 默认代理
+  rules:
+  - clash_mode: direct
+    server: local
+  - clash_mode: global
+    server: foreign
+  - rule_set:
+    - sandbox-direct
+    server: local
+  final: foreign
+  strategy: ipv4_only
+  independent_cache: false
+  cache_capacity: 10240
+devices: {}

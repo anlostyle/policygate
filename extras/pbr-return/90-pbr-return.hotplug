@@ -1,0 +1,17 @@
+#!/bin/sh
+[ "$ACTION" = "ifup" ] || exit 0
+if [ -f /etc/pbr-return.env ]; then
+  # shellcheck disable=SC1091
+  . /etc/pbr-return.env
+fi
+TARGETS="${HOTPLUG_IFACES:-wan|lan}"
+OLD_IFS="$IFS"
+IFS="|, "
+for iface in $TARGETS; do
+  if [ "$INTERFACE" = "$iface" ]; then
+    IFS="$OLD_IFS"
+    /usr/sbin/pbr-return.sh start
+    exit 0
+  fi
+done
+IFS="$OLD_IFS"

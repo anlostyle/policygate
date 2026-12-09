@@ -1,0 +1,1490 @@
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Activity,
+  AlertTriangle,
+  ArrowRight,
+  Box,
+  Cpu,
+  Filter,
+  Gauge,
+  Globe,
+  Laptop,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Server,
+  ShieldAlert,
+  Sparkles,
+  Trash2,
+  X,
+} from "lucide-react";
+import { api } from "../api/client";
+import { Modal } from "../components/Modal";
+import { useToast } from "../components/ToastProvider";
+import type {
+  ConnAgentHealth,
+  FeatureFlags,
+  QuotaForecastMonitor,
+  TrafficClientRow,
+  TrafficDevicesResponse,
+  TrafficLeaksResponse,
+  TrafficRange,
+  TrafficScope,
+  TrafficSummaryResponse,
+  TrafficTrendPoint,
+} from "../types";
+import { formatBytes, formatGB } from "../utils/format";
+
+interface TrafficDashboardProps {
+  features?: FeatureFlags;
+  onAddRule: (domainOrIp: string) => void;
+  onGoOverview: () => void;
+}
+
+const RANGE_OPTIONS: { value: TrafficRange; label: string }[] = [
+  { value: "24h", label: "24 小时" },
+  { value: "7d", label: "7 天" },
+  { value: "30d", label: "30 天" },
+];
+
+const SCOPE_OPTIONS: { value: TrafficScope; label: string }[] = [
+  { value: "all", label: "全部" },
+  { value: "proxy", label: "代理" },
+  { value: "direct", label: "直连" },
+  { value: "metered", label: "配额节点" },
+];
+
+const TIER_OPTIONS: { value: string; label: string }[] = [
+  { value: "", label: "全部等级" },
+  { value: "premium", label: "优质" },
+  { value: "standard", label: "标准" },
+  { value: "bulk", label: "大流量" },
+];
+
+function formatFullTs(ts: number, bucketSec: number): string {
+  const d = new Date(ts * 1000);
+  if (bucketSec >= 86400) {
+    return d.toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit", weekday: "short" });
+  }
+  return d.toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
+function tierLabel(tier: string): string {
+  if (tier === "premium") return "优质";
+  if (tier === "bulk") return "大流量";
+  if (tier === "direct") return "直连";
+  return "标准";
+}
+
+function StackedTrendChart({
+  points,
+  bucketSec,
+}: {
+  points: TrafficTrendPoint[];
+  bucketSec: number;
+}) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+
+  const width = 760;
+  const height = 190;
+  const padL = 54;
+  const padR = 14;
+  const padT = 14;
+  const padB = 26;
+  const plotW = width - padL - padR;
+  const plotH = height - padT - padB;
+
+  const maxTotal = useMemo(() => {
+    const mx = Math.max(0, ...points.map((p) => p.total_bytes));
+    return mx > 0 ? mx * 1.12 : 1024;
+  }, [points]);
+
+  const yTicks = useMemo(() => {
+    return [0, 0.5, 1].map((ratio) => ({
+      ratio,
+      val: maxTotal * ratio,
+      y: padT + plotH * (1 - ratio),
+    }));
+  }, [maxTotal, plotH]);
+
+  if (points.length === 0) {
+    return (
+      <div
+        className="h-44 rounded-lg flex flex-col items-center justify-center text-xs gap-1.5"
+        style={{ background: "var(--surface-2)", color: "var(--text-muted)" }}
+      >
+        <Activity size={18} />
+        <span>暂无该筛选条件下的趋势样本（采集器每 30 秒落盘一次）</span>
+      </div>
+    );
+  }
+
+  const slotW = plotW / points.length;
+  const barW = Math.max(4, Math.min(26, slotW * 0.68));
+  const labelEvery = Math.max(1, Math.ceil(points.length / 8));
+  const hovered = hoverIdx !== null ? points[hoverIdx] : null;
+
+  return (
+    <div className="relative">
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        className="w-full h-48 select-none"
+        onMouseLeave={() => setHoverIdx(null)}
+        role="img"
+        aria-label="流量趋势堆叠柱状图"
+      >
+        {/* Horizontal grid lines + Y-axis labels */}
+        {yTicks.map((t, i) => (
+          <g key={i}>
+            <line
+              x1={padL}
+              y1={t.y}
+              x2={width - padR}
+              y2={t.y}
+              stroke="var(--grid)"
+              strokeWidth="1"
+              strokeDasharray={i === 0 ? undefined : "3 3"}
+            />
+            <text
+              x={padL - 6}
+              y={t.y + 3.5}
+              textAnchor="end"
+              fontSize="10"
+              fill="var(--text-muted)"
+              className="mono"
+            >
+              {t.val === 0 ? "0" : formatBytes(t.val, 0)}
+            </text>
+          </g>
+        ))}
+
+        {/* Stacked bars: bottom = metered, middle = other_proxy, top = direct */}
+        {points.map((p, idx) => {
+          const cx = padL + idx * slotW + slotW / 2;
+          const x = cx - barW / 2;
+          const isHover = hoverIdx === idx;
+
+          const hMetered = (p.metered_bytes / maxTotal) * plotH;
+          const hOther = (p.other_proxy_bytes / maxTotal) * plotH;
+          const hDirect = (p.direct_bytes / maxTotal) * plotH;
+
+          const yMetered = padT + plotH - hMetered;
+          const yOther = yMetered - hOther;
+          const yDirect = yOther - hDirect;
+
+          return (
+            <g
+              key={p.ts}
+              onMouseEnter={() => setHoverIdx(idx)}
+              className="cursor-pointer"
+            >
+              {/* Full-slot invisible hit zone + subtle hover highlight */}
+              <rect
+                x={padL + idx * slotW}
+                y={padT}
+                width={slotW}
+                height={plotH}
+                fill={isHover ? "var(--accent-soft)" : "transparent"}
+                opacity={isHover ? 0.55 : 0}
+                rx={3}
+              />
+              {hMetered > 0.5 && (
+                <rect
+                  x={x}
+                  y={yMetered}
+                  width={barW}
+                  height={hMetered}
+                  fill="var(--warning)"
+                  opacity={isHover ? 1 : 0.9}
+                  rx={1.5}
+                />
+              )}
+              {hOther > 0.5 && (
+                <rect
+                  x={x}
+                  y={yOther}
+                  width={barW}
+                  height={hOther}
+                  fill="var(--accent)"
+                  opacity={isHover ? 1 : 0.85}
+                  rx={1.5}
+                />
+              )}
+              {hDirect > 0.5 && (
+                <rect
+                  x={x}
+                  y={yDirect}
+                  width={barW}
+                  height={hDirect}
+                  fill="var(--good)"
+                  opacity={isHover ? 0.88 : 0.55}
+                  rx={1.5}
+                />
+              )}
+              {(idx % labelEvery === 0 || idx === points.length - 1) && (
+                <text
+                  x={cx}
+                  y={height - 7}
+                  textAnchor="middle"
+                  fontSize="10"
+                  fill={isHover ? "var(--text-primary)" : "var(--text-muted)"}
+                  className="mono"
+                >
+                  {p.label}
+                </text>
+              )}
+            </g>
+          );
+        })}
+      </svg>
+
+      {/* Interactive Tooltip */}
+      {hovered && hoverIdx !== null && (
+        <div
+          className="mt-1 px-3 py-2 rounded-lg text-[11px] flex flex-wrap items-center justify-between gap-x-4 gap-y-1"
+          style={{
+            background: "var(--surface-2)",
+            border: "1px solid var(--border)",
+          }}
+        >
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="mono font-semibold">{formatFullTs(hovered.ts, bucketSec)}</span>
+            <span className="mono font-semibold">总计 {formatBytes(hovered.total_bytes)}</span>
+            <span className="mono" style={{ color: "var(--text-secondary)" }}>
+              (↓ {formatBytes(hovered.download_bytes)} / ↑ {formatBytes(hovered.upload_bytes)})
+            </span>
+          </div>
+          <div className="flex items-center gap-3 flex-wrap mono">
+            <span style={{ color: "var(--warning-ink)" }}>
+              ● 配额节点 {formatBytes(hovered.metered_bytes)}
+            </span>
+            <span style={{ color: "var(--accent)" }}>
+              ● 其他代理 {formatBytes(hovered.other_proxy_bytes)}
+            </span>
+            <span style={{ color: "var(--good-ink)" }}>
+              ● 直连 {formatBytes(hovered.direct_bytes)}
+            </span>
+          </div>
+          {Object.keys(hovered.by_outbound || {}).length > 0 && (
+            <div className="w-full flex items-center gap-2 flex-wrap text-[10px]" style={{ color: "var(--text-muted)" }}>
+              <span>Top 出口:</span>
+              {Object.entries(hovered.by_outbound)
+                .slice(0, 4)
+                .map(([ob, bytes]) => (
+                  <span key={ob} className="pp-chip !py-0 !px-1.5 text-[10px] mono">
+                    {ob}: {formatBytes(bytes)}
+                  </span>
+                ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficDashboardProps) {
+  const [range, setRange] = useState<TrafficRange>("24h");
+  const [scope, setScope] = useState<TrafficScope>("all");
+  const [tier, setTier] = useState<string>("");
+  const [tag, setTag] = useState<string>("");
+  const [outbound, setOutbound] = useState<string>("");
+  const [clientKey, setClientKey] = useState<string>("");
+  const [clientLabel, setClientLabel] = useState<string>("");
+  const [scene, setScene] = useState<string>("");
+
+  const [summary, setSummary] = useState<TrafficSummaryResponse | null>(null);
+  const [leaks, setLeaks] = useState<TrafficLeaksResponse | null>(null);
+  const [forecast, setForecast] = useState<QuotaForecastMonitor[]>([]);
+  const [agents, setAgents] = useState<ConnAgentHealth[]>([]);
+  const [devicesInfo, setDevicesInfo] = useState<TrafficDevicesResponse | null>(null);
+
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [syncingUnifi, setSyncingUnifi] = useState(false);
+  const { flash } = useToast();
+
+  // Alias modal state
+  const [aliasModalIp, setAliasModalIp] = useState<string | null>(null);
+  const [aliasValue, setAliasValue] = useState("");
+  const [aliasNote, setAliasNote] = useState("");
+  const [aliasHasManual, setAliasHasManual] = useState(false);
+  const [savingAlias, setSavingAlias] = useState(false);
+
+  const fetchSummary = useCallback(async () => {
+    const s = await api.getTrafficSummary({
+      range,
+      scope,
+      tier: tier || undefined,
+      tag: tag || undefined,
+      outbound: outbound || undefined,
+      client_key: clientKey || undefined,
+      scene: scene || undefined,
+    });
+    setSummary(s);
+  }, [range, scope, tier, tag, outbound, clientKey, scene]);
+
+  const fetchAux = useCallback(async () => {
+    const leakRange: "24h" | "7d" = range === "24h" ? "24h" : "7d";
+    const [lk, fc, ag, dev] = await Promise.all([
+      api.getTrafficLeaks(leakRange).catch(() => null),
+      api.getQuotaForecast().catch(() => null),
+      api.getConnAgents().catch(() => null),
+      api.listTrafficDevices().catch(() => null),
+    ]);
+    if (lk) setLeaks(lk);
+    if (fc) setForecast(fc.monitors || []);
+    if (ag) setAgents(ag.agents || []);
+    if (dev) setDevicesInfo(dev);
+  }, [range]);
+
+  const refreshAll = useCallback(
+    async (silent = false) => {
+      if (!silent) setRefreshing(true);
+      try {
+        await Promise.all([fetchSummary(), fetchAux()]);
+      } catch (ex) {
+        if (!silent) {
+          flash("error", `加载流量统计失败: ${ex instanceof Error ? ex.message : String(ex)}`);
+        }
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [fetchSummary, fetchAux]
+  );
+
+  useEffect(() => {
+    void refreshAll(false);
+  }, [refreshAll]);
+
+  // Light auto-refresh every 30s to align with SQLite flush cadence
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      void refreshAll(true);
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [refreshAll]);
+
+  const openAliasEditor = (row: TrafficClientRow, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!row.source_ip) return;
+    const existing = devicesInfo?.devices.find((d) => d.ip === row.source_ip);
+    setAliasModalIp(row.source_ip);
+    setAliasValue(existing?.manual_alias || (row.device_source === "manual" ? row.device_name : "") || "");
+    setAliasNote(existing?.manual_note || "");
+    setAliasHasManual(Boolean(existing?.manual_alias));
+  };
+
+  const handleSaveAlias = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!aliasModalIp || !aliasValue.trim()) return;
+    setSavingAlias(true);
+    try {
+      const nextDev = await api.setDeviceAlias(aliasModalIp, aliasValue.trim(), aliasNote.trim());
+      setDevicesInfo(nextDev);
+      setAliasModalIp(null);
+      flash("ok", `已保存 ${aliasModalIp} 的自定义设备名「${aliasValue.trim()}」`);
+      await fetchSummary();
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setSavingAlias(false);
+    }
+  };
+
+  const handleDeleteAlias = async () => {
+    if (!aliasModalIp) return;
+    setSavingAlias(true);
+    try {
+      const nextDev = await api.deleteDeviceAlias(aliasModalIp);
+      setDevicesInfo(nextDev);
+      setAliasModalIp(null);
+      flash("ok", `已清除 ${aliasModalIp} 的手动别名`);
+      await fetchSummary();
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setSavingAlias(false);
+    }
+  };
+
+  const handleSyncUnifi = async () => {
+    setSyncingUnifi(true);
+    try {
+      const res = await api.syncUnifiDevices();
+      if (res.ok) {
+        flash("ok", `UniFi 设备名同步完成（共同步 ${res.synced_count} 条 IP 映射）`);
+        await refreshAll(true);
+      } else {
+        flash("error", res.error || "UniFi 同步失败");
+      }
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setSyncingUnifi(false);
+    }
+  };
+
+  const hasActiveDrilldown = Boolean(clientKey || outbound || scene || tier || tag);
+
+  const clearAllFilters = () => {
+    setTier("");
+    setTag("");
+    setOutbound("");
+    setClientKey("");
+    setClientLabel("");
+    setScene("");
+  };
+
+  const kpis = summary?.kpis;
+  const collector = summary?.collector;
+  const maxClientBytes = Math.max(1, ...(summary?.clients || []).map((c) => c.total_bytes));
+  const maxDomainBytes = Math.max(1, ...(summary?.domains || []).map((d) => d.total_bytes));
+
+  return (
+    <div className="space-y-4">
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-lg sm:text-xl font-semibold m-0">流量大盘</h2>
+
+        <div className="flex items-center gap-2 flex-wrap">
+          {collector && (
+            <span
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium"
+              style={{
+                background: collector.connected ? "var(--good-soft)" : "var(--surface-2)",
+                color: collector.connected ? "var(--good-ink)" : "var(--text-muted)",
+              }}
+              title={
+                collector.last_flush_at
+                  ? `最近落盘: ${new Date(collector.last_flush_at).toLocaleString("zh-CN", { hour12: false })} · DB ${formatBytes(collector.db_size_bytes)}`
+                  : "等待首次落盘"
+              }
+            >
+              <span
+                className="w-1.5 h-1.5 rounded-full"
+                style={{ background: collector.connected ? "var(--good)" : "var(--warning)" }}
+              />
+              {collector.connected
+                ? `采集中 (${collector.active_connections} 连接)`
+                : collector.enabled
+                ? "等待代理网关连接流"
+                : "采集已停用"}
+            </span>
+          )}
+          <button
+            type="button"
+            className="pp-btn text-xs"
+            disabled={refreshing}
+            onClick={() => void refreshAll(false)}
+          >
+            <RefreshCw size={13} className={refreshing ? "animate-spin" : ""} /> 刷新
+          </button>
+        </div>
+      </div>
+
+      {/* Filter Bar */}
+      <div className="pp-card p-3 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {/* Time Range */}
+          <div className="inline-flex items-center rounded-lg p-0.5" style={{ background: "var(--surface-2)" }}>
+            {RANGE_OPTIONS.map((opt) => {
+              const active = range === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setRange(opt.value)}
+                  className="px-2.5 py-1 rounded-md text-xs cursor-pointer transition"
+                  style={{
+                    background: active ? "var(--surface-1)" : "transparent",
+                    color: active ? "var(--accent)" : "var(--text-secondary)",
+                    fontWeight: active ? 600 : 400,
+                    boxShadow: active ? "0 1px 2px rgba(0,0,0,0.08)" : "none",
+                  }}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Generic Scope */}
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {SCOPE_OPTIONS.map((opt) => {
+              const active = scope === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setScope(opt.value)}
+                  className="px-2.5 py-1 rounded-full text-xs cursor-pointer transition"
+                  style={{
+                    background: active
+                      ? opt.value === "metered"
+                        ? "var(--warning)"
+                        : "var(--accent)"
+                      : "var(--surface-2)",
+                    color: active
+                      ? opt.value === "metered"
+                        ? "#2b1d00"
+                        : "#ffffff"
+                      : "var(--text-secondary)",
+                    fontWeight: active ? 600 : 400,
+                  }}
+                >
+                  {opt.label}
+                  {opt.value === "metered" && summary && summary.metered_nodes.length > 0 && (
+                    <span className="ml-1 opacity-80">({summary.metered_nodes.length})</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Secondary node metadata filters (Tier / Tags / Specific Outbound) */}
+        <div className="flex flex-wrap items-center gap-2 text-xs pt-1" style={{ borderTop: "1px solid var(--grid)" }}>
+          <span className="inline-flex items-center gap-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+            <Filter size={12} /> 节点筛选:
+          </span>
+
+          <div className="flex items-center gap-1 flex-wrap">
+            {TIER_OPTIONS.map((opt) => {
+              const active = tier === opt.value;
+              return (
+                <button
+                  key={opt.value || "all-tier"}
+                  type="button"
+                  onClick={() => setTier(active ? "" : opt.value)}
+                  className="px-2 py-0.5 rounded-md text-[11px] cursor-pointer transition"
+                  style={{
+                    background: active ? "var(--accent-soft)" : "var(--surface-2)",
+                    color: active ? "var(--accent)" : "var(--text-secondary)",
+                    border: active ? "1px solid var(--accent)" : "1px solid transparent",
+                    fontWeight: active ? 600 : 400,
+                  }}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {(summary?.available_tags || []).length > 0 && (
+            <div className="flex items-center gap-1 flex-wrap">
+              <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                标签:
+              </span>
+              {summary?.available_tags.map((t) => {
+                const active = tag === t;
+                return (
+                  <button
+                    key={t}
+                    type="button"
+                    onClick={() => setTag(active ? "" : t)}
+                    className="px-2 py-0.5 rounded-full text-[11px] cursor-pointer transition"
+                    style={{
+                      background: active ? "var(--accent)" : "var(--chip)",
+                      color: active ? "#ffffff" : "var(--text-secondary)",
+                    }}
+                  >
+                    #{t}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {(summary?.available_outbounds || []).length > 0 && (
+            <select
+              className="pp-input !py-1 text-[11px] ml-auto"
+              value={outbound}
+              onChange={(e) => setOutbound(e.target.value)}
+              aria-label="按出口节点筛选"
+            >
+              <option value="">全部出口节点</option>
+              {summary?.available_outbounds.map((ob) => (
+                <option key={ob} value={ob}>
+                  {ob}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+
+        {/* Active Drill-Down Chip Bar */}
+        {hasActiveDrilldown && (
+          <div className="flex items-center gap-1.5 flex-wrap pt-1.5 text-xs" style={{ borderTop: "1px solid var(--grid)" }}>
+            <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+              当前筛选:
+            </span>
+            {clientKey && (
+              <span className="pp-chip pp-chip-scene text-[11px]">
+                客户端: {clientLabel || clientKey}
+                <button
+                  type="button"
+                  className="ml-1 cursor-pointer bg-transparent border-0 p-0 text-inherit"
+                  onClick={() => {
+                    setClientKey("");
+                    setClientLabel("");
+                  }}
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            )}
+            {outbound && (
+              <span className="pp-chip pp-chip-scene text-[11px]">
+                出口: {outbound}
+                <button
+                  type="button"
+                  className="ml-1 cursor-pointer bg-transparent border-0 p-0 text-inherit"
+                  onClick={() => setOutbound("")}
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            )}
+            {scene && (
+              <span className="pp-chip pp-chip-scene text-[11px]">
+                场景: {scene}
+                <button
+                  type="button"
+                  className="ml-1 cursor-pointer bg-transparent border-0 p-0 text-inherit"
+                  onClick={() => setScene("")}
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            )}
+            {tier && (
+              <span className="pp-chip pp-chip-scene text-[11px]">
+                等级: {tierLabel(tier)}
+                <button
+                  type="button"
+                  className="ml-1 cursor-pointer bg-transparent border-0 p-0 text-inherit"
+                  onClick={() => setTier("")}
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            )}
+            {tag && (
+              <span className="pp-chip pp-chip-scene text-[11px]">
+                标签: #{tag}
+                <button
+                  type="button"
+                  className="ml-1 cursor-pointer bg-transparent border-0 p-0 text-inherit"
+                  onClick={() => setTag("")}
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            )}
+            <button
+              type="button"
+              className="text-[11px] underline cursor-pointer bg-transparent border-0 ml-auto"
+              style={{ color: "var(--text-secondary)" }}
+              onClick={clearAllFilters}
+            >
+              清空筛选
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* KPI Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        {/* KPI 1: Total Traffic */}
+        <div className="pp-card p-3.5 space-y-1.5">
+          <div className="flex items-center justify-between text-[11px]" style={{ color: "var(--text-secondary)" }}>
+            <span>总流量（{RANGE_OPTIONS.find((r) => r.value === range)?.label}）</span>
+            <span className="mono">{kpis?.conn_count ?? 0} 连接</span>
+          </div>
+          <div className="text-xl font-bold mono">{loading ? "..." : formatBytes(kpis?.total_bytes)}</div>
+          <div className="flex items-center justify-between text-[11px] mono" style={{ color: "var(--text-muted)" }}>
+            <span>↓ {formatBytes(kpis?.download_bytes)} · ↑ {formatBytes(kpis?.upload_bytes)}</span>
+            <span style={{ color: "var(--accent)" }}>代理 {kpis?.proxy_ratio_pct ?? 0}%</span>
+          </div>
+          <div className="h-1.5 rounded-full overflow-hidden flex" style={{ background: "var(--surface-2)" }}>
+            <div style={{ width: `${Math.min(100, kpis?.proxy_ratio_pct ?? 0)}%`, background: "var(--accent)" }} />
+            <div style={{ width: `${Math.max(0, 100 - (kpis?.proxy_ratio_pct ?? 0))}%`, background: "var(--good)", opacity: 0.5 }} />
+          </div>
+        </div>
+
+        {/* KPI 2: Metered Nodes */}
+        <button
+          type="button"
+          onClick={() => setScope(scope === "metered" ? "all" : "metered")}
+          className="pp-card p-3.5 space-y-1.5 text-left cursor-pointer transition"
+          style={{
+            borderColor: scope === "metered" ? "var(--warning)" : "var(--border)",
+          }}
+        >
+          <div className="flex items-center justify-between text-[11px]" style={{ color: "var(--text-secondary)" }}>
+            <span className="inline-flex items-center gap-1">
+              <Gauge size={12} style={{ color: "var(--warning-ink)" }} /> 配额节点流量
+            </span>
+            <span className="pp-chip !py-0 !px-1.5 text-[10px]">
+              {summary?.metered_nodes.length ?? 0} 节点
+            </span>
+          </div>
+          <div className="text-xl font-bold mono" style={{ color: "var(--warning-ink)" }}>
+            {loading ? "..." : formatBytes(kpis?.metered_bytes)}
+          </div>
+          <div className="text-[11px] flex items-center justify-between" style={{ color: "var(--text-muted)" }}>
+            <span>占当前视图 {kpis?.metered_ratio_pct ?? 0}%</span>
+            <span className="underline">{scope === "metered" ? "查看全部" : "仅看配额节点"}</span>
+          </div>
+        </button>
+
+        {/* KPI 3: Top Client / Container */}
+        <div
+          className="pp-card p-3.5 space-y-1.5 cursor-pointer transition"
+          onClick={() => {
+            if (kpis?.top_client) {
+              setClientKey(kpis.top_client.client_key);
+              setClientLabel(kpis.top_client.display_name);
+            }
+          }}
+        >
+          <div className="flex items-center justify-between text-[11px]" style={{ color: "var(--text-secondary)" }}>
+            <span>最高流量客户端 / 容器</span>
+            {kpis?.top_client?.container_name ? (
+              <Box size={12} style={{ color: "var(--accent)" }} />
+            ) : (
+              <Laptop size={12} style={{ color: "var(--text-muted)" }} />
+            )}
+          </div>
+          <div className="text-sm font-semibold truncate" title={kpis?.top_client?.display_name || "-"}>
+            {kpis?.top_client?.display_name || "暂无数据"}
+          </div>
+          <div className="flex items-center justify-between text-[11px] mono" style={{ color: "var(--text-muted)" }}>
+            <span>{kpis?.top_client ? formatBytes(kpis.top_client.total_bytes) : "-"}</span>
+            {kpis?.top_client && <span style={{ color: "var(--accent)" }}>筛选此项 →</span>}
+          </div>
+        </div>
+
+        {/* KPI 4: Top Domain */}
+        <div className="pp-card p-3.5 space-y-1.5">
+          <div className="flex items-center justify-between text-[11px]" style={{ color: "var(--text-secondary)" }}>
+            <span>最高流量域名</span>
+            <Globe size={12} style={{ color: "var(--text-muted)" }} />
+          </div>
+          <div className="text-sm font-semibold mono truncate" title={kpis?.top_domain?.sample_host || "-"}>
+            {kpis?.top_domain?.domain_root || "暂无数据"}
+          </div>
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span className="mono" style={{ color: "var(--text-muted)" }}>
+              {kpis?.top_domain ? formatBytes(kpis.top_domain.total_bytes) : "-"}
+            </span>
+            {kpis?.top_domain && (
+              <button
+                type="button"
+                className="text-[11px] font-medium cursor-pointer bg-transparent border-0 p-0"
+                style={{ color: "var(--accent)" }}
+                onClick={() => onAddRule(kpis.top_domain!.domain_root)}
+              >
+                + 加规则
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Interactive Trend Chart */}
+      <div className="pp-card p-4 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold m-0">流量趋势分布</h3>
+          <div className="flex items-center gap-3 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+            <span className="inline-flex items-center gap-1">
+              <span className="w-2.5 h-2.5 rounded-sm inline-block" style={{ background: "var(--warning)" }} />
+              配额节点
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="w-2.5 h-2.5 rounded-sm inline-block" style={{ background: "var(--accent)" }} />
+              其他代理
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="w-2.5 h-2.5 rounded-sm inline-block" style={{ background: "var(--good)", opacity: 0.6 }} />
+              直连
+            </span>
+          </div>
+        </div>
+        <StackedTrendChart points={summary?.trend || []} bucketSec={summary?.bucket_sec || 3600} />
+      </div>
+
+      {/* Main 2-Column Drill-Down: Clients/Containers & Domains */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {/* Clients / Containers Ranking */}
+        <div className="pp-card p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold m-0">客户端 / 容器排行</h3>
+            <span className="pp-chip text-[11px]">{summary?.clients.length ?? 0} 项</span>
+          </div>
+
+          <div className="space-y-1.5 max-h-[380px] overflow-y-auto pr-0.5">
+            {(summary?.clients || []).map((c) => {
+              const isSelected = clientKey === c.client_key;
+              const isContainer = Boolean(c.container_host && c.container_name);
+              const barPct = Math.max(2, Math.round((c.total_bytes / maxClientBytes) * 100));
+              return (
+                <div
+                  key={c.client_key}
+                  onClick={() => {
+                    if (isSelected) {
+                      setClientKey("");
+                      setClientLabel("");
+                    } else {
+                      setClientKey(c.client_key);
+                      setClientLabel(c.display_name);
+                    }
+                  }}
+                  className="p-2.5 rounded-lg cursor-pointer transition space-y-1"
+                  style={{
+                    background: isSelected ? "var(--accent-soft)" : "var(--surface-2)",
+                    border: `1px solid ${isSelected ? "var(--accent)" : "transparent"}`,
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      {isContainer ? (
+                        <span
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-semibold shrink-0"
+                          style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                        >
+                          <Box size={11} />
+                          {c.container_host} · {c.container_name}
+                        </span>
+                      ) : (
+                        <span className="font-medium truncate" title={`${c.display_name} (${c.source_ip})`}>
+                          {c.display_name}
+                        </span>
+                      )}
+                      {!isContainer && c.display_name !== c.source_ip && (
+                        <span className="mono text-[10px] shrink-0" style={{ color: "var(--text-muted)" }}>
+                          {c.source_ip}
+                        </span>
+                      )}
+                      {c.source_ip && !isContainer && (
+                        <button
+                          type="button"
+                          onClick={(e) => openAliasEditor(c, e)}
+                          className="p-0.5 rounded cursor-pointer bg-transparent border-0 opacity-70 hover:opacity-100"
+                          style={{ color: "var(--text-secondary)" }}
+                          title={`编辑 ${c.source_ip} 的自定义别名`}
+                        >
+                          <Pencil size={11} />
+                        </button>
+                      )}
+                    </div>
+                    <div className="mono font-semibold whitespace-nowrap shrink-0">
+                      {formatBytes(c.total_bytes)}
+                    </div>
+                  </div>
+
+                  <div className="h-1.5 rounded-full overflow-hidden" style={{ background: "var(--surface-1)" }}>
+                    <div
+                      className="h-full rounded-full"
+                      style={{
+                        width: `${barPct}%`,
+                        background: c.metered_bytes > c.total_bytes * 0.5 ? "var(--warning)" : "var(--accent)",
+                      }}
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 text-[10px] mono" style={{ color: "var(--text-muted)" }}>
+                    <span>
+                      ↓ {formatBytes(c.download_bytes)} · ↑ {formatBytes(c.upload_bytes)} · {c.conn_count} 连接
+                    </span>
+                    <span className="flex items-center gap-1.5">
+                      {c.metered_bytes > 0 && (
+                        <span style={{ color: "var(--warning-ink)" }}>
+                          配额 {formatBytes(c.metered_bytes)}
+                        </span>
+                      )}
+                      {c.top_outbound && <span>{c.top_outbound}</span>}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+            {!loading && (summary?.clients || []).length === 0 && (
+              <div className="py-10 text-center text-xs" style={{ color: "var(--text-muted)" }}>
+                当前筛选范围暂无客户端流量记录
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Domains Ranking */}
+        <div className="pp-card p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold m-0">域名消耗排行</h3>
+            <span className="pp-chip text-[11px]">{summary?.domains.length ?? 0} 项</span>
+          </div>
+
+          <div className="space-y-1.5 max-h-[380px] overflow-y-auto pr-0.5">
+            {(summary?.domains || []).map((d) => {
+              const barPct = Math.max(2, Math.round((d.total_bytes / maxDomainBytes) * 100));
+              return (
+                <div
+                  key={d.domain_root}
+                  className="p-2.5 rounded-lg space-y-1"
+                  style={{ background: "var(--surface-2)" }}
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="mono font-medium truncate" title={d.sample_host}>
+                        {d.domain_root}
+                      </span>
+                      {d.is_leak && (
+                        <span
+                          className="px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0"
+                          style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+                        >
+                          🐠 兜底
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="mono font-semibold">{formatBytes(d.total_bytes)}</span>
+                      <button
+                        type="button"
+                        className="pp-btn !py-0.5 !px-1.5 text-[10px]"
+                        style={{
+                          borderColor: "var(--accent)",
+                          color: "var(--accent)",
+                          background: "var(--accent-soft)",
+                        }}
+                        onClick={() => onAddRule(d.domain_root)}
+                        title={`为 ${d.domain_root} 测试路由并加规则`}
+                      >
+                        <Plus size={10} /> 加规则
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="h-1.5 rounded-full overflow-hidden" style={{ background: "var(--surface-1)" }}>
+                    <div
+                      className="h-full rounded-full"
+                      style={{
+                        width: `${barPct}%`,
+                        background: d.is_metered ? "var(--warning)" : "var(--accent)",
+                      }}
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 text-[10px]" style={{ color: "var(--text-muted)" }}>
+                    <div className="flex items-center gap-1 min-w-0 truncate">
+                      {d.primary_scene && <span className="pp-chip !py-0 !px-1.5 text-[10px]">{d.primary_scene}</span>}
+                      {d.primary_outbound && (
+                        <span
+                          className="pp-chip !py-0 !px-1.5 text-[10px]"
+                          style={
+                            d.is_metered
+                              ? { background: "var(--warning-soft)", color: "var(--warning-ink)" }
+                              : undefined
+                          }
+                        >
+                          {d.primary_outbound}
+                        </span>
+                      )}
+                    </div>
+                    <span className="mono shrink-0">
+                      ↓ {formatBytes(d.download_bytes)} · ↑ {formatBytes(d.upload_bytes)}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+            {!loading && (summary?.domains || []).length === 0 && (
+              <div className="py-10 text-center text-xs" style={{ color: "var(--text-muted)" }}>
+                当前筛选范围暂无域名流量记录
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Outbounds & Scenes Row */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {/* Outbounds Cards */}
+        <div className="pp-card p-4 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold m-0 flex items-center gap-1.5">
+              <Server size={14} style={{ color: "var(--accent)" }} /> 出口节点分布
+            </h3>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {(summary?.outbounds || []).map((ob) => {
+              const active = outbound === ob.outbound;
+              return (
+                <button
+                  key={ob.outbound}
+                  type="button"
+                  onClick={() => setOutbound(active ? "" : ob.outbound)}
+                  className="p-2.5 rounded-lg text-left cursor-pointer transition space-y-1.5"
+                  style={{
+                    background: active ? "var(--accent-soft)" : "var(--surface-2)",
+                    border: `1px solid ${
+                      active ? "var(--accent)" : ob.is_metered ? "var(--warning)" : "var(--border)"
+                    }`,
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-1 text-xs">
+                    <span className="font-semibold truncate">{ob.outbound}</span>
+                    <span className="mono font-semibold shrink-0">{formatBytes(ob.total_bytes)}</span>
+                  </div>
+                  <div className="flex items-center gap-1 flex-wrap">
+                    {ob.is_metered && (
+                      <span
+                        className="px-1.5 py-0 rounded text-[10px] font-semibold"
+                        style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+                      >
+                        配额监控
+                      </span>
+                    )}
+                    {ob.is_proxy && ob.tier !== "standard" && (
+                      <span className="pp-chip !py-0 !px-1.5 text-[10px]">{tierLabel(ob.tier)}</span>
+                    )}
+                    {ob.tags.slice(0, 2).map((t) => (
+                      <span key={t} className="pp-chip !py-0 !px-1.5 text-[10px]">
+                        #{t}
+                      </span>
+                    ))}
+                    <span className="ml-auto mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                      {ob.share_pct}%
+                    </span>
+                  </div>
+                  <div className="h-1 rounded-full overflow-hidden" style={{ background: "var(--surface-1)" }}>
+                    <div
+                      className="h-full rounded-full"
+                      style={{
+                        width: `${Math.max(2, ob.share_pct)}%`,
+                        background: ob.is_metered
+                          ? "var(--warning)"
+                          : ob.is_proxy
+                          ? "var(--accent)"
+                          : "var(--good)",
+                      }}
+                    />
+                  </div>
+                </button>
+              );
+            })}
+            {!loading && (summary?.outbounds || []).length === 0 && (
+              <div className="sm:col-span-2 py-6 text-center text-xs" style={{ color: "var(--text-muted)" }}>
+                暂无出口节点记录
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Scenes Distribution */}
+        <div className="pp-card p-4 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold m-0">场景策略分布</h3>
+          </div>
+          <div className="space-y-2">
+            {(summary?.scenes || []).map((sc) => {
+              const active = scene === sc.scene;
+              return (
+                <button
+                  key={sc.scene}
+                  type="button"
+                  onClick={() => setScene(active ? "" : sc.scene)}
+                  className="w-full p-2 rounded-lg text-left cursor-pointer transition space-y-1"
+                  style={{
+                    background: active ? "var(--accent-soft)" : "var(--surface-2)",
+                    border: `1px solid ${active ? "var(--accent)" : "transparent"}`,
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-medium truncate">{sc.scene}</span>
+                    <span className="mono text-[11px]">
+                      <span className="font-semibold">{formatBytes(sc.total_bytes)}</span>
+                      <span className="ml-1.5" style={{ color: "var(--text-muted)" }}>
+                        ({sc.share_pct}%)
+                      </span>
+                    </span>
+                  </div>
+                  <div className="h-1.5 rounded-full overflow-hidden" style={{ background: "var(--surface-1)" }}>
+                    <div
+                      className="h-full rounded-full"
+                      style={{
+                        width: `${Math.max(2, sc.share_pct)}%`,
+                        background: sc.scene.includes("漏网") ? "var(--warning)" : "var(--accent)",
+                      }}
+                    />
+                  </div>
+                </button>
+              );
+            })}
+            {!loading && (summary?.scenes || []).length === 0 && (
+              <div className="py-6 text-center text-xs" style={{ color: "var(--text-muted)" }}>
+                暂无场景流量记录
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Bottom Diagnostics: Leak Audit & VPS Quota Exhaustion Forecast */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {/* 🐠 兜底流量分析 */}
+        <div className="pp-card p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold m-0 flex items-center gap-1.5">
+              <ShieldAlert size={15} style={{ color: "var(--warning-ink)" }} /> 🐠 兜底流量分析
+            </h3>
+            {leaks && (
+              <span
+                className="px-2 py-0.5 rounded-full text-[11px] mono font-semibold"
+                style={{
+                  background: leaks.total_leak_bytes > 0 ? "var(--warning-soft)" : "var(--good-soft)",
+                  color: leaks.total_leak_bytes > 0 ? "var(--warning-ink)" : "var(--good-ink)",
+                }}
+              >
+                兜底 {formatBytes(leaks.total_leak_bytes)} ({leaks.leak_ratio_pct}%)
+              </span>
+            )}
+          </div>
+
+          <div className="space-y-2 max-h-[340px] overflow-y-auto pr-0.5">
+            {(leaks?.items || []).slice(0, 12).map((item) => (
+              <div
+                key={item.domain_root}
+                className="p-2.5 rounded-lg text-xs space-y-1.5"
+                style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="mono font-semibold truncate" title={item.sample_host}>
+                      {item.domain_root}
+                    </div>
+                    <div className="text-[10px] truncate" style={{ color: "var(--text-muted)" }}>
+                      {item.top_client ? `主要客户端: ${item.top_client}` : ""}
+                      {item.top_outbound ? ` · 出口: ${item.top_outbound}` : ""}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="mono font-semibold" style={{ color: item.is_metered ? "var(--warning-ink)" : undefined }}>
+                      {formatBytes(item.total_bytes)}
+                    </span>
+                    <button
+                      type="button"
+                      className="pp-btn pp-btn-primary !py-1 !px-2 text-[11px]"
+                      onClick={() => onAddRule(item.domain_root)}
+                    >
+                      <Plus size={11} /> 加规则
+                    </button>
+                  </div>
+                </div>
+
+                {item.suggested_geosites.length > 0 ? (
+                  <div className="flex items-center gap-1.5 flex-wrap text-[10px]">
+                    <span className="inline-flex items-center gap-0.5" style={{ color: "var(--accent)" }}>
+                      <Sparkles size={10} /> 推荐规则集:
+                    </span>
+                    {item.suggested_geosites.map((sg) => (
+                      <span key={sg.category} className="pp-chip pp-chip-scene !py-0 !px-1.5 text-[10px] mono">
+                        geosite:{sg.category}
+                        {sg.surge_list ? ` · Surge:${sg.surge_list}` : ""}
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                    {item.is_ip
+                      ? "裸 IP 连接（无 SNI/域名）"
+                      : leaks?.geosite_ready
+                      ? item.broad_geosites.length > 0
+                        ? `仅匹配宽泛分类 (${item.broad_geosites.join(", ")})，建议添加域名后缀规则`
+                        : "未命中特定 geosite 分类，建议直接添加 domain_suffix 规则"
+                      : "geosite.dat 索引尚未就绪"}
+                  </div>
+                )}
+              </div>
+            ))}
+            {(!leaks || leaks.items.length === 0) && (
+              <div className="py-8 text-center text-xs" style={{ color: "var(--good-ink)" }}>
+                ✅ 当前周期内没有显著的兜底流量
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* 📉 VPS 配额预测 */}
+        <div className="pp-card p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold m-0 flex items-center gap-1.5">
+              <Gauge size={15} style={{ color: "var(--accent)" }} /> 📉 VPS 配额预测
+            </h3>
+            <button
+              type="button"
+              className="pp-btn !py-1 !px-2.5 text-[11px]"
+              onClick={onGoOverview}
+            >
+              调整节点出口 <ArrowRight size={11} />
+            </button>
+          </div>
+
+          <div className="space-y-2.5">
+            {forecast.map((m) => {
+              const barColor = m.will_exceed
+                ? "var(--critical)"
+                : m.projected_pct >= m.warn_threshold_pct
+                ? "var(--warning)"
+                : "var(--good)";
+              const curW = Math.min(100, m.used_pct);
+              const projExtraW = Math.max(0, Math.min(100, m.projected_pct) - curW);
+
+              return (
+                <div
+                  key={m.monitor_id}
+                  className="p-3 rounded-xl space-y-2 text-xs"
+                  style={{
+                    background: "var(--surface-2)",
+                    border: `1px solid ${m.will_exceed ? "var(--critical)" : "var(--border)"}`,
+                  }}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="font-semibold">{m.name}</span>
+                        {m.node_name && (
+                          <span className="pp-chip pp-chip-scene !py-0 !px-1.5 text-[10px]">
+                            {m.node_name}
+                          </span>
+                        )}
+                        {m.multiplier !== 1 && (
+                          <span
+                            className="px-1.5 py-0 rounded text-[10px] mono"
+                            style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+                          >
+                            ×{m.multiplier} 倍率
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[10px] mt-0.5" style={{ color: "var(--text-muted)" }}>
+                        {m.sample_window_label}
+                      </div>
+                    </div>
+
+                    <span
+                      className="px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0 inline-flex items-center gap-1"
+                      style={{
+                        background: m.will_exceed
+                          ? "var(--critical-soft)"
+                          : m.projected_pct >= m.warn_threshold_pct
+                          ? "var(--warning-soft)"
+                          : "var(--good-soft)",
+                        color: m.will_exceed
+                          ? "var(--critical-ink)"
+                          : m.projected_pct >= m.warn_threshold_pct
+                          ? "var(--warning-ink)"
+                          : "var(--good-ink)",
+                      }}
+                    >
+                      {m.will_exceed && <AlertTriangle size={10} />}
+                      {m.will_exceed
+                        ? `预计超额 (${m.projected_pct}%)`
+                        : m.projected_pct >= m.warn_threshold_pct
+                        ? `偏高 (${m.projected_pct}%)`
+                        : `安全 (${m.projected_pct}%)`}
+                    </span>
+                  </div>
+
+                  {/* Dual Current + Projected Bar */}
+                  <div className="space-y-1">
+                    <div className="h-2 rounded-full overflow-hidden flex" style={{ background: "var(--surface-1)" }}>
+                      <div
+                        style={{ width: `${curW}%`, background: barColor }}
+                        title={`当前已用 ${m.used_pct}%`}
+                      />
+                      {projExtraW > 0 && (
+                        <div
+                          style={{
+                            width: `${projExtraW}%`,
+                            background: barColor,
+                            opacity: 0.35,
+                          }}
+                          title={`预计期末达到 ${m.projected_pct}%`}
+                        />
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] mono">
+                      <span>
+                        已用 {formatGB(m.used_bytes)} / {formatGB(m.plan_bytes)} ({m.used_pct}%)
+                      </span>
+                      <span style={{ color: "var(--text-secondary)" }}>
+                        日均 {formatBytes(m.daily_avg_bytes)}/天
+                        {m.days_to_exhaust !== null && m.days_to_exhaust < 60
+                          ? ` · 约 ${m.days_to_exhaust} 天耗尽`
+                          : ""}
+                        {m.days_until_reset !== null ? ` · ${m.days_until_reset} 天后重置` : ""}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Top clients / domains consuming this VPS */}
+                  {(m.top_clients.length > 0 || m.top_domains.length > 0) && (
+                    <div
+                      className="pt-1.5 flex flex-wrap gap-1.5 text-[10px]"
+                      style={{ borderTop: "1px solid var(--grid)", color: "var(--text-secondary)" }}
+                    >
+                      {m.top_clients.slice(0, 3).map((tc) => (
+                        <span key={tc.client_key} className="pp-chip !py-0 !px-1.5 text-[10px]">
+                          {tc.display_name}: {formatBytes(tc.total_bytes)}
+                        </span>
+                      ))}
+                      {m.top_domains.slice(0, 2).map((td) => (
+                        <span key={td.domain_root} className="pp-chip !py-0 !px-1.5 text-[10px] mono">
+                          {td.domain_root}: {formatBytes(td.total_bytes)}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+            {forecast.length === 0 && (
+              <div
+                className="py-8 text-center text-xs rounded-lg"
+                style={{ background: "var(--surface-2)", color: "var(--text-muted)" }}
+              >
+                尚未配置已启用的 VPS 流量配额监控（可在「节点与订阅」页添加）
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Compact Footer Bar: gated behind conn-agent / UniFi configuration */}
+      {(() => {
+        const showAgents = Boolean(features?.conn_agents_configured || agents.length > 0);
+        const showUnifi = Boolean(features?.unifi_configured || devicesInfo?.unifi_configured);
+        if (!showAgents && !showUnifi) return null;
+        return (
+          <div className="pp-card px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+            {showAgents && (
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
+                  <Cpu size={13} /> 容器探针:
+                </span>
+                {agents.map((ag) => (
+                  <span
+                    key={ag.ip}
+                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px]"
+                    style={{
+                      background: ag.online ? "var(--good-soft)" : "var(--critical-soft)",
+                      color: ag.online ? "var(--good-ink)" : "var(--critical-ink)",
+                    }}
+                    title={
+                      ag.online
+                        ? `${ag.url} · ${ag.conntrack_source} · bridge缓存 ${ag.bridge_cache_size} / host缓存 ${ag.host_cache_size}`
+                        : `${ag.url} · ${ag.error || "离线"}`
+                    }
+                  >
+                    <span
+                      className="w-1.5 h-1.5 rounded-full"
+                      style={{ background: ag.online ? "var(--good)" : "var(--critical)" }}
+                    />
+                    <span className="font-semibold">{ag.host_label}</span>
+                    {ag.online ? (
+                      <span className="mono opacity-90">{ag.containers_count} 容器</span>
+                    ) : (
+                      <span>离线</span>
+                    )}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {showUnifi && (
+              <div className="flex items-center gap-2 ml-auto">
+                {devicesInfo && (
+                  <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    UniFi: 已缓存 {devicesInfo.unifi_count} 台
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="pp-btn !py-1 !px-2.5 text-[11px]"
+                  disabled={syncingUnifi}
+                  onClick={() => void handleSyncUnifi()}
+                >
+                  <RefreshCw size={11} className={syncingUnifi ? "animate-spin" : ""} />
+                  {syncingUnifi ? "同步中..." : "同步 UniFi 设备名"}
+                </button>
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* Manual IP Alias Modal */}
+      <Modal
+        open={aliasModalIp !== null}
+        title={`设置设备别名 (${aliasModalIp || ""})`}
+        onClose={() => setAliasModalIp(null)}
+        maxWidth="max-w-md"
+      >
+        <form onSubmit={handleSaveAlias} className="space-y-3 text-xs">
+          <div>
+            <label className="block mb-1 font-medium">自定义名称（优先级高于 UniFi / WireGuard）</label>
+            <input
+              className="pp-input w-full"
+              placeholder="例如：客厅 Apple TV / 主控 Mac mini"
+              value={aliasValue}
+              onChange={(e) => setAliasValue(e.target.value)}
+              required
+              autoFocus
+            />
+          </div>
+          <div>
+            <label className="block mb-1 font-medium">备注（可选）</label>
+            <input
+              className="pp-input w-full"
+              placeholder="房间位置或用途"
+              value={aliasNote}
+              onChange={(e) => setAliasNote(e.target.value)}
+            />
+          </div>
+          <div className="flex items-center justify-between gap-2 pt-2">
+            {aliasHasManual ? (
+              <button
+                type="button"
+                className="pp-btn pp-btn-danger"
+                disabled={savingAlias}
+                onClick={() => void handleDeleteAlias()}
+              >
+                <Trash2 size={12} /> 清除别名
+              </button>
+            ) : (
+              <span />
+            )}
+            <div className="flex items-center gap-2">
+              <button type="button" className="pp-btn" onClick={() => setAliasModalIp(null)}>
+                取消
+              </button>
+              <button type="submit" className="pp-btn pp-btn-primary" disabled={savingAlias || !aliasValue.trim()}>
+                {savingAlias ? "保存中..." : "保存"}
+              </button>
+            </div>
+          </div>
+        </form>
+      </Modal>
+    </div>
+  );
+}

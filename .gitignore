@@ -1,0 +1,30 @@
+# Runtime & Secrets (NEVER commit)
+.env
+.env.local
+docker-compose.override.yml
+data/
+secrets/
+sandbox/.runtime/
+*.key
+*.pem
+*.db
+*.db-wal
+*.db-shm
+
+# Dependencies & Build artifacts
+node_modules/
+frontend/node_modules/
+frontend/dist/
+.venv/
+backend/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.vite/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/

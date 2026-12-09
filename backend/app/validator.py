@@ -1,0 +1,739 @@
+"""5-step validation, structured diff, and publish pipeline with SSE streaming."""
+from __future__ import annotations
+
+import asyncio
+import difflib
+import json
+import os
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any, AsyncGenerator
+
+import httpx
+import yaml
+
+from .compiler import analyze_conflicts, compile_policy
+from .config import Settings
+from .gateway_driver import GatewayDriver, create_gateway_driver
+from .renderer import Renderer
+from .store import PolicyStore, canonicalize_policy_yaml
+
+
+def _rule_label(r: dict[str, Any]) -> str:
+    return f"{r.get('category') or r.get('tag')} → {r['outbound']}"
+
+
+def _canonical_yaml_diff(live_yaml: str | None, draft_yaml: str) -> str:
+    """Compute unified diff between canonicalized YAML documents, falling back to raw text on parse error."""
+    draft_canonical = canonicalize_policy_yaml(draft_yaml)
+    if live_yaml:
+        live_canonical = canonicalize_policy_yaml(live_yaml)
+        if live_canonical is not None and draft_canonical is not None:
+            live_text = live_canonical
+            draft_text = draft_canonical
+        else:
+            live_text = live_yaml
+            draft_text = draft_yaml
+    else:
+        live_text = ""
+        draft_text = draft_canonical if draft_canonical is not None else draft_yaml
+
+    return "".join(
+        difflib.unified_diff(
+            live_text.splitlines(keepends=True),
+            draft_text.splitlines(keepends=True),
+            fromfile="live/policy.yaml",
+            tofile="draft/policy.yaml",
+            n=3,
+        )
+    )
+
+
+def compute_structured_diff(
+    draft_rules: dict[str, Any],
+    draft_yaml: str,
+    live_rules: dict[str, Any] | None,
+    live_yaml: str | None,
+    rendered_draft: dict[str, str] | None = None,
+    live_manifest: dict[str, Any] | None = None,
+    live_rendered: dict[str, str] | None = None,
+    nodes_changed: bool = False,
+) -> dict[str, Any]:
+    """Compute structured group/rule/order diff + unified YAML diff + rendered target byte diff."""
+    live_r = live_rules or {"groups": [], "rules": [], "final": ""}
+
+    def _groups_map(d: dict[str, Any]) -> dict[str, list[str]]:
+        return {g["id"]: list(g.get("children") or []) for g in d.get("groups", [])}
+
+    ga = _groups_map(live_r)
+    gb = _groups_map(draft_rules)
+    groups_added = [{"id": k, "children": gb[k]} for k in gb if k not in ga]
+    groups_removed = [{"id": k, "children": ga[k]} for k in ga if k not in gb]
+    groups_changed = [
+        {"id": k, "before": ga[k], "after": gb[k]}
+        for k in gb
+        if k in ga and ga[k] != gb[k]
+    ]
+
+    ra = [_rule_label(r) for r in live_r.get("rules", [])]
+    rb = [_rule_label(r) for r in draft_rules.get("rules", [])]
+    rules_removed = [x for x in ra if x not in rb]
+    rules_added = [x for x in rb if x not in ra]
+    common_a = [x for x in ra if x in rb]
+    common_b = [x for x in rb if x in ra]
+    order_changed = common_a != common_b
+
+    final_changed = (
+        {"before": live_r.get("final", ""), "after": draft_rules.get("final", "")}
+        if live_r.get("final", "") != draft_rules.get("final", "")
+        else None
+    )
+
+    yaml_diff = _canonical_yaml_diff(live_yaml, draft_yaml)
+
+    live_sizes = (live_manifest or {}).get("sizes") or {}
+    live_dev_sizes = (live_manifest or {}).get("device_sizes") or {}
+    sizes: dict[str, Any] = {}
+    rendered_changed_targets: list[str] = []
+    if rendered_draft:
+        for tgt in ("singbox", "clash", "surge"):
+            sizes[tgt] = {
+                "draft": len(rendered_draft.get(tgt, "").encode("utf-8")),
+                "live": live_sizes.get(tgt),
+            }
+        dev_sizes: dict[str, Any] = {}
+        for k, content in rendered_draft.items():
+            if k.startswith("device:"):
+                _, dev_id, tgt = k.split(":", 2)
+                dk = f"{dev_id}:{tgt}"
+                dev_sizes[dk] = {
+                    "draft": len(content.encode("utf-8")),
+                    "live": live_dev_sizes.get(dk),
+                }
+        sizes["devices"] = dev_sizes
+
+        if live_rendered is not None:
+            for k, content in rendered_draft.items():
+                if live_rendered.get(k) != content:
+                    rendered_changed_targets.append(k)
+
+    effective_nodes_changed = bool(nodes_changed or (rendered_changed_targets and not yaml_diff.strip()))
+    has_changes = bool(
+        live_rules is None
+        or groups_added
+        or groups_removed
+        or groups_changed
+        or rules_added
+        or rules_removed
+        or order_changed
+        or final_changed
+        or yaml_diff.strip()
+        or nodes_changed
+        or bool(rendered_changed_targets)
+    )
+
+    return {
+        "has_changes": has_changes,
+        "has_live": live_rules is not None,
+        "nodes_changed": effective_nodes_changed,
+        "rendered_changed_targets": rendered_changed_targets,
+        "groups": {
+            "added": groups_added,
+            "removed": groups_removed,
+            "changed": groups_changed,
+        },
+        "rules": {
+            "added": rules_added,
+            "removed": rules_removed,
+            "order_changed": order_changed,
+        },
+        "final_changed": final_changed,
+        "yaml_diff": yaml_diff,
+        "sizes": sizes,
+    }
+
+
+def summarize_diff_commit_message(diff: dict[str, Any]) -> str:
+    """Generate a concise Chinese commit message from a structured policy diff."""
+    if not diff or not diff.get("has_changes"):
+        return "更新路由策略"
+    if not diff.get("has_live"):
+        return "初始化发布路由策略"
+
+    parts: list[str] = []
+    rules = diff.get("rules") or {}
+    r_add = rules.get("added") or []
+    r_rem = rules.get("removed") or []
+    if len(r_add) == 1 and not r_rem:
+        parts.append(f"新增 1 条规则 ({r_add[0]})")
+    elif len(r_rem) == 1 and not r_add:
+        parts.append(f"移除 1 条规则 ({r_rem[0]})")
+    elif r_add or r_rem:
+        seg = []
+        if r_add:
+            seg.append(f"+{len(r_add)}")
+        if r_rem:
+            seg.append(f"-{len(r_rem)}")
+        parts.append(f"{' / '.join(seg)} 规则")
+
+    if rules.get("order_changed") and not (r_add or r_rem):
+        parts.append("调整规则顺序")
+
+    groups = diff.get("groups") or {}
+    g_add = groups.get("added") or []
+    g_rem = groups.get("removed") or []
+    g_chg = groups.get("changed") or []
+    if g_add or g_rem or g_chg:
+        if len(g_chg) == 1 and not g_add and not g_rem:
+            parts.append(f"调整场景 {g_chg[0]['id']}")
+        else:
+            parts.append("调整场景分组")
+
+    if diff.get("final_changed"):
+        parts.append(f"修改兜底出口为 {diff['final_changed']['after']}")
+
+    if diff.get("nodes_changed") or (diff.get("rendered_changed_targets") and not (diff.get("yaml_diff") or "").strip()):
+        if not parts:
+            return "更新代理节点配置"
+        parts.append("更新代理节点")
+
+    return "；".join(parts) if parts else "更新路由策略"
+
+
+async def _check_remote_urls(checks: list[tuple[str, str]]) -> list[tuple[str, str, bool, int]]:
+    results: list[tuple[str, str, bool, int]] = []
+    if not checks:
+        return results
+
+    async with httpx.AsyncClient(follow_redirects=True, timeout=15.0) as client:
+        sem = asyncio.Semaphore(8)
+
+        async def _probe(label: str, url: str) -> tuple[str, str, bool, int]:
+            async with sem:
+                try:
+                    resp = await client.head(url)
+                    ok = resp.status_code == 200
+                    return (label, url, ok, resp.status_code)
+                except Exception:
+                    return (label, url, False, 0)
+
+        results = list(await asyncio.gather(*(_probe(l, u) for l, u in checks)))
+    return results
+
+
+def _generate_ephemeral_tls_pair(td: Path, singbox_bin: str) -> tuple[Path, Path]:
+    """Generate a throwaway self-signed cert/key pair inside temp dir for offline sing-box check."""
+    cert_path = td / "ephemeral.crt"
+    key_path = td / "ephemeral.key"
+    proc = subprocess.run(
+        [singbox_bin, "generate", "tls-keypair", "localhost"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if proc.returncode == 0 and "BEGIN CERTIFICATE" in proc.stdout and "BEGIN" in proc.stdout:
+        out = proc.stdout
+        m_key = re.search(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]+?-----END [A-Z0-9 ]*PRIVATE KEY-----", out)
+        m_crt = re.search(r"-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----", out)
+        if m_key and m_crt:
+            key_path.write_text(m_key.group(0) + "\n", encoding="utf-8")
+            cert_path.write_text(m_crt.group(0) + "\n", encoding="utf-8")
+            return cert_path, key_path
+    # Fallback to openssl if available
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-nodes", "-keyout", str(key_path), "-out", str(cert_path),
+            "-days", "1", "-subj", "/CN=localhost",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    return cert_path, key_path
+
+
+def _validate_singbox(
+    content: str,
+    settings: Settings,
+    check_router: bool,
+    gateway_driver: GatewayDriver | None = None,
+) -> tuple[str, str]:
+    """Validate sing-box JSON. Returns (status: ok|skipped|error, detail)."""
+    try:
+        parsed = json.loads(content)
+        if not isinstance(parsed, dict) or "outbounds" not in parsed or "route" not in parsed:
+            return "error", "sing-box JSON 缺少 outbounds 或 route 字段"
+    except Exception as exc:
+        return "error", f"sing-box JSON 解析失败: {exc}"
+
+    local_msg: str | None = None
+    if settings.has_singbox():
+        with tempfile.TemporaryDirectory(prefix="pp-singbox-") as td:
+            td_path = Path(td)
+            check_obj = json.loads(content)
+            substituted_certs = 0
+            ephemeral_pair: tuple[Path, Path] | None = None
+            for ib in check_obj.get("inbounds") or []:
+                if not isinstance(ib, dict):
+                    continue
+                tls = ib.get("tls")
+                if not isinstance(tls, dict):
+                    continue
+                cp = tls.get("certificate_path")
+                kp = tls.get("key_path")
+                missing_cp = isinstance(cp, str) and cp and not Path(cp).is_file()
+                missing_kp = isinstance(kp, str) and kp and not Path(kp).is_file()
+                if missing_cp or missing_kp:
+                    if ephemeral_pair is None:
+                        ephemeral_pair = _generate_ephemeral_tls_pair(td_path, settings.singbox_bin)
+                    if missing_cp:
+                        tls["certificate_path"] = str(ephemeral_pair[0])
+                    if missing_kp:
+                        tls["key_path"] = str(ephemeral_pair[1])
+                    substituted_certs += 1
+
+            cfg = td_path / "config.json"
+            cfg.write_text(json.dumps(check_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+            proc = subprocess.run(
+                [settings.singbox_bin, "check", "-c", str(cfg)],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if proc.returncode != 0:
+                return "error", f"sing-box check 失败: {(proc.stderr or proc.stdout).strip()}"
+            ver_proc = subprocess.run([settings.singbox_bin, "version"], capture_output=True, text=True, timeout=5)
+            ver = ver_proc.stdout.splitlines()[0].strip() if ver_proc.returncode == 0 and ver_proc.stdout else "sing-box"
+            suffix = f"（{substituted_certs} 个路由器证书路径已用临时自签证书替代校验）" if substituted_certs else ""
+            local_msg = f"{ver} check 通过{suffix}"
+
+    if check_router:
+        driver = gateway_driver or create_gateway_driver(settings)
+        if driver.ssh_available or driver.driver_name != "legacy_ssh":
+            try:
+                r_status, r_detail = driver.validate_remote_config(content)
+                if r_status == "ok":
+                    return "ok", (f"{local_msg} + {r_detail}" if local_msg else r_detail)
+                if r_status == "error":
+                    return "error", r_detail
+            except NotImplementedError as exc:
+                if local_msg:
+                    return "ok", f"{local_msg}（远端校验暂未启用：{exc}）"
+                return "skipped", f"远端校验暂未启用：{exc}"
+            except Exception as exc:
+                if local_msg:
+                    return "error", f"网关远端校验失败（{exc}）"
+                return "skipped", f"网关远端不可达（{exc}），已降级为 JSON 结构校验"
+
+    if local_msg:
+        return "ok", local_msg
+
+    return "skipped", "离线/开发模式：未配置 sing-box 二进制或 ROUTER_SSH，已完成 JSON 结构校验"
+
+
+def _validate_clash(content: str, settings: Settings, expect_wg_ip: str | None = None) -> tuple[str, str]:
+    """Validate Clash YAML + optional mihomo -t + optional WG injection."""
+    try:
+        parsed = yaml.safe_load(content)
+        if not isinstance(parsed, dict) or "proxies" not in parsed or "proxy-groups" not in parsed or "rules" not in parsed:
+            return "error", "Clash YAML 缺少 proxies / proxy-groups / rules"
+    except Exception as exc:
+        return "error", f"Clash YAML 解析失败: {exc}"
+
+    wg_info = ""
+    if expect_wg_ip is not None:
+        wg_nodes = [p for p in (parsed.get("proxies") or []) if isinstance(p, dict) and p.get("name") == "🏠 WG"]
+        if not wg_nodes:
+            return "error", "缺少 🏠 WG WireGuard 节点"
+        actual_ip = str(wg_nodes[0].get("ip", ""))
+        if expect_wg_ip and actual_ip != expect_wg_ip:
+            return "error", f"🏠 WG IP 不匹配：期望 {expect_wg_ip}，实际 {actual_ip}"
+        wg_info = f" · 🏠 WG={actual_ip}"
+
+    if settings.has_mihomo():
+        with tempfile.TemporaryDirectory(prefix="pp-mh-") as td:
+            cfg = Path(td) / "config.yaml"
+            cfg.write_text(content, encoding="utf-8")
+            proc = subprocess.run(
+                [settings.mihomo_bin, "-t", "-d", td],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            if proc.returncode == 0 and "test is successful" in out:
+                return "ok", f"mihomo -t 通过{wg_info}"
+            return "error", f"mihomo -t 失败: {out.strip()[-400:]}"
+
+    return "skipped", f"mihomo 二进制未安装，已完成 YAML 结构校验{wg_info}"
+
+
+def _validate_surge(content: str, expect_wg_ip: str | None = None) -> tuple[str, str, list[str]]:
+    """Validate Surge conf: no missing source, required sections, optional WireGuard HomeWG."""
+    warnings: list[str] = []
+    missing_sources = [l for l in content.splitlines() if l.startswith("# [no surge source]")]
+    if missing_sources:
+        return "error", f"Surge 有 {len(missing_sources)} 条规则缺少来源: {missing_sources[0]}", warnings
+
+    skipped = [l[2:] for l in content.splitlines() if l.startswith("# [skipped:")]
+    warnings.extend(skipped)
+
+    for sec in ("[General]", "[Proxy]", "[Proxy Group]", "[Rule]"):
+        if sec not in content:
+            return "error", f"Surge 配置缺少段 {sec}", warnings
+
+    wg_info = ""
+    if expect_wg_ip is not None:
+        if "[WireGuard HomeWG]" not in content:
+            return "error", "Surge 设备配置缺少 [WireGuard HomeWG]", warnings
+        m = re.search(r"\[WireGuard HomeWG\][\s\S]*?^self-ip\s*=\s*(\S+)", content, re.MULTILINE)
+        actual_ip = m.group(1) if m else ""
+        if expect_wg_ip and actual_ip != expect_wg_ip:
+            return "error", f"Surge HomeWG self-ip 不匹配：期望 {expect_wg_ip}，实际 {actual_ip}", warnings
+        wg_info = f" · HomeWG={actual_ip}"
+
+    return "ok", f"Surge 规则来源齐全{wg_info}", warnings
+
+
+async def run_validation_pipeline(
+    store: PolicyStore,
+    renderer: Renderer,
+    settings: Settings,
+    *,
+    apply: bool = False,
+    message: str = "Update routing policy",
+    check_remote: bool = False,
+    check_router: bool = True,
+    reload_momo: bool = False,
+    gateway_driver: GatewayDriver | None = None,
+) -> AsyncGenerator[tuple[str, dict[str, Any]], None]:
+    """Stream SSE events for the 5-step compile -> render -> validate -> diff -> (publish) pipeline."""
+    steps_state: list[dict[str, Any]] = [
+        {"step": 1, "title": "编译策略", "status": "pending", "detail": ""},
+        {"step": 2, "title": "生成三端与设备配置", "status": "pending", "detail": ""},
+        {"step": 3, "title": "三端与设备校验", "status": "pending", "detail": ""},
+        {"step": 4, "title": "计算策略差异", "status": "pending", "detail": ""},
+        {"step": 5, "title": "发布与生效" if apply else "预览完成", "status": "pending", "detail": ""},
+    ]
+    all_errors: list[str] = []
+    all_warnings: list[str] = []
+
+    def _emit_step(idx: int, status: str, detail: str) -> tuple[str, dict[str, Any]]:
+        steps_state[idx]["status"] = status
+        steps_state[idx]["detail"] = detail
+        return ("step", dict(steps_state[idx]))
+
+    # ---------------- Step 1: Compile ----------------
+    yield _emit_step(0, "running", "正在编译 policy.yaml ...")
+    draft_yaml = store.read_draft_yaml()
+    draft_policy = store.read_draft_policy()
+    compiled = compile_policy(draft_policy)
+    conflicts = analyze_conflicts(draft_policy)
+
+    for w in compiled.warnings:
+        all_warnings.append(w)
+        yield ("log", {"step": 1, "level": "warn", "message": f"⚠️ {w}"})
+    for c in conflicts:
+        lvl = "error" if c["severity"] == "error" else "warn"
+        if c["severity"] == "error":
+            all_warnings.append(c["message"]) if c["code"] == "missing_surge_source" else all_errors.append(c["message"])
+        else:
+            all_warnings.append(c["message"])
+        yield ("log", {"step": 1, "level": lvl, "message": f"[冲突检测] {c['message']}"})
+
+    if check_remote and compiled.checks:
+        yield ("log", {"step": 1, "level": "info", "message": f"正在远程检查 {len(compiled.checks)} 个规则集 URL ..."})
+        url_results = await _check_remote_urls(compiled.checks)
+        for label, url, ok, code in url_results:
+            if not ok:
+                msg = f"规则集不存在（HTTP {code}）：{label} → {url}"
+                compiled.errors.append(msg)
+                yield ("log", {"step": 1, "level": "error", "message": f"❌ {msg}"})
+        yield ("log", {"step": 1, "level": "info", "message": f"远程规则集检查完成（{len(url_results)} 项）"})
+
+    if compiled.errors:
+        all_errors.extend(compiled.errors)
+        for e in compiled.errors:
+            yield ("log", {"step": 1, "level": "error", "message": f"❌ {e}"})
+        yield _emit_step(0, "error", f"编译失败（{len(compiled.errors)} 个错误）")
+        yield (
+            "result",
+            {
+                "passed": False,
+                "applied": False,
+                "steps": steps_state,
+                "errors": all_errors,
+                "warnings": all_warnings,
+                "diff": None,
+            },
+        )
+        return
+
+    s = compiled.stats
+    summary_1 = f"{s['scenes']} 个场景 · {s['rules']} 条路由（约束 {s['constraints']} 条）"
+    yield ("log", {"step": 1, "level": "ok", "message": f"✅ 编译通过：{summary_1}"})
+    yield _emit_step(0, "ok", summary_1)
+
+    # ---------------- Step 2: Render ----------------
+    yield _emit_step(1, "running", "正在通过 generator.js 渲染三端配置 ...")
+    proxies = store.get_enabled_outbounds()
+    sb_overlay = store.load_singbox_overlay()
+    client_overlay = store.load_client_overlay()
+    home_wg = store.load_home_wg()
+    devices = draft_policy.get("devices") or {}
+
+    try:
+        rendered = await asyncio.to_thread(
+            renderer.render_all,
+            compiled.rules_json,
+            proxies,
+            sb_overlay,
+            client_overlay,
+            home_wg,
+            devices,
+        )
+    except Exception as exc:
+        all_errors.append(f"渲染失败: {exc}")
+        yield ("log", {"step": 2, "level": "error", "message": f"❌ 渲染失败: {exc}"})
+        yield _emit_step(1, "error", str(exc))
+        yield (
+            "result",
+            {
+                "passed": False,
+                "applied": False,
+                "steps": steps_state,
+                "errors": all_errors,
+                "warnings": all_warnings,
+                "diff": None,
+            },
+        )
+        return
+
+    dev_keys = [k for k in rendered if k.startswith("device:")]
+    for key in ("singbox", "clash", "surge"):
+        yield (
+            "log",
+            {
+                "step": 2,
+                "level": "info",
+                "message": f"生成 {key:8s}: {len(rendered[key].encode('utf-8'))} B",
+            },
+        )
+    yield _emit_step(1, "ok", f"已生成 3 个基础目标 + {len(dev_keys)} 个设备变体（{len(proxies)} 个启用节点）")
+
+    # ---------------- Step 3: Validate ----------------
+    yield _emit_step(2, "running", "正在校验 sing-box / Clash / Surge 及设备配置 ...")
+    val_failed = False
+
+    driver = gateway_driver or create_gateway_driver(settings, store=store)
+    sb_status, sb_detail = await asyncio.to_thread(
+        _validate_singbox, rendered["singbox"], settings, check_router, driver
+    )
+    yield ("log", {"step": 3, "level": "ok" if sb_status == "ok" else ("warn" if sb_status == "skipped" else "error"), "message": f"[sing-box] {sb_detail}"})
+    if sb_status == "error":
+        val_failed = True
+        all_errors.append(sb_detail)
+
+    cl_status, cl_detail = await asyncio.to_thread(_validate_clash, rendered["clash"], settings, None)
+    yield ("log", {"step": 3, "level": "ok" if cl_status == "ok" else ("warn" if cl_status == "skipped" else "error"), "message": f"[Clash] {cl_detail}"})
+    if cl_status == "error":
+        val_failed = True
+        all_errors.append(cl_detail)
+
+    sg_status, sg_detail, sg_warns = _validate_surge(rendered["surge"], None)
+    yield ("log", {"step": 3, "level": "ok" if sg_status == "ok" else "error", "message": f"[Surge] {sg_detail}"})
+    for sw in sg_warns:
+        all_warnings.append(f"Surge {sw}")
+        yield ("log", {"step": 3, "level": "warn", "message": f"⚠️ Surge {sw}"})
+    if sg_status == "error":
+        val_failed = True
+        all_errors.append(sg_detail)
+
+    # Validate per-device variants
+    wg_devices = (home_wg or {}).get("devices") or {}
+    for key in dev_keys:
+        _, dev_id, tgt = key.split(":", 2)
+        dev_wg = wg_devices.get(dev_id)
+        expect_ip = dev_wg.get("ip") if isinstance(dev_wg, dict) else None
+        if tgt == "clash":
+            st, det = await asyncio.to_thread(_validate_clash, rendered[key], settings, expect_ip)
+        else:
+            st, det, _ = _validate_surge(rendered[key], expect_ip)
+        lvl = "ok" if st == "ok" else ("warn" if st == "skipped" else "error")
+        yield ("log", {"step": 3, "level": lvl, "message": f"[{dev_id} ({tgt})] {det}"})
+        if st == "error":
+            val_failed = True
+            all_errors.append(f"{dev_id} ({tgt}): {det}")
+
+    if val_failed:
+        yield _emit_step(2, "error", f"校验未通过（{len(all_errors)} 项错误）")
+    else:
+        skipped_any = any(x == "skipped" for x in (sb_status, cl_status))
+        yield _emit_step(
+            2,
+            "ok" if not skipped_any else "warn",
+            "三端及设备校验全部通过" if not skipped_any else "结构校验通过（部分外部校验器未安装/离线跳过）",
+        )
+
+    # ---------------- Step 4: Diff ----------------
+    yield _emit_step(3, "running", "正在比对草稿与线上版本差异 ...")
+    live_rendered_map = store.get_all_live_rendered(list(rendered.keys())) if store.has_live() else None
+    diff = compute_structured_diff(
+        draft_rules=compiled.rules_json,
+        draft_yaml=draft_yaml,
+        live_rules=store.read_live_rules(),
+        live_yaml=store.read_live_yaml(),
+        rendered_draft=rendered,
+        live_manifest=store.load_live_manifest(),
+        live_rendered=live_rendered_map,
+        nodes_changed=store.is_nodes_dirty(),
+    )
+    if not diff["has_changes"]:
+        diff_summary = "与线上一致"
+    elif diff["rules"]["added"] or diff["rules"]["removed"] or diff["rules"]["order_changed"]:
+        diff_summary = (
+            f"+{len(diff['rules']['added'])} / -{len(diff['rules']['removed'])} 规则"
+            + (" · 顺序变化" if diff["rules"]["order_changed"] else "")
+        )
+    elif diff["nodes_changed"] or diff["rendered_changed_targets"]:
+        diff_summary = f"节点/下发产物变更（{len(diff['rendered_changed_targets']) or '多'} 项）"
+    else:
+        diff_summary = "策略配置有变更"
+    yield ("log", {"step": 4, "level": "info", "message": f"差异摘要：{diff_summary}"})
+    yield _emit_step(3, "ok", diff_summary)
+
+    if val_failed:
+        yield _emit_step(4, "error", "因校验未通过，未发布")
+        yield (
+            "result",
+            {
+                "passed": False,
+                "applied": False,
+                "steps": steps_state,
+                "errors": all_errors,
+                "warnings": all_warnings,
+                "diff": diff,
+            },
+        )
+        return
+
+    # ---------------- Step 5: Preview Done OR Apply ----------------
+    if not apply:
+        yield _emit_step(
+            4,
+            "ok",
+            "预演通过，未改动线上配置" if diff["has_changes"] else "预演通过，与线上完全一致",
+        )
+        yield (
+            "result",
+            {
+                "passed": True,
+                "applied": False,
+                "no_changes": not diff["has_changes"],
+                "steps": steps_state,
+                "errors": all_errors,
+                "warnings": all_warnings,
+                "diff": diff,
+            },
+        )
+        return
+
+    if not diff["has_changes"]:
+        yield ("log", {"step": 5, "level": "info", "message": "ℹ️ 策略与全部渲染产物均与当前线上版本一致，已跳过发布与代理网关重载"})
+        yield _emit_step(4, "ok", "与线上完全一致，无需发布")
+        yield (
+            "result",
+            {
+                "passed": True,
+                "applied": False,
+                "no_changes": True,
+                "momo_reloaded": False,
+                "steps": steps_state,
+                "errors": all_errors,
+                "warnings": all_warnings,
+                "diff": diff,
+            },
+        )
+        return
+
+    yield _emit_step(4, "running", "正在备份、提交 Git 并原子切换 live/ ...")
+    effective_message = (message or "").strip() or summarize_diff_commit_message(diff)
+    manifest = await asyncio.to_thread(
+        store.publish_live_atomic,
+        draft_yaml,
+        compiled.rules_json,
+        rendered,
+        effective_message,
+    )
+    yield (
+        "log",
+        {
+            "step": 5,
+            "level": "ok",
+            "message": f"✅ 已发布版本 {manifest['short_sha']}（备份: {manifest['backup'] or '首次发布'}）",
+        },
+    )
+
+    # Verify live rendered bytes match validated output
+    for tgt in ("singbox", "clash", "surge"):
+        live_content = store.get_live_rendered(tgt)
+        if live_content != rendered[tgt]:
+            all_errors.append(f"线上 {tgt} 文件与已校验版本不一致")
+            yield _emit_step(4, "error", f"线上 {tgt} 校验失败")
+            yield (
+                "result",
+                {
+                    "passed": False,
+                    "applied": False,
+                    "steps": steps_state,
+                    "errors": all_errors,
+                    "warnings": all_warnings,
+                    "diff": diff,
+                },
+            )
+            return
+
+    yield ("log", {"step": 5, "level": "ok", "message": "✅ 线上 singbox / clash / surge 已验证与预演版本逐字节一致"})
+
+    momo_reloaded = False
+    if reload_momo:
+        if driver.ssh_available or driver.driver_name != "legacy_ssh":
+            yield ("log", {"step": 5, "level": "info", "message": f"正在通过 {driver.driver_name} 驱动通知网关重载 ..."})
+            try:
+                ok, detail = await asyncio.to_thread(driver.reload_gateway)
+                if ok:
+                    momo_reloaded = True
+                    yield ("log", {"step": 5, "level": "ok", "message": f"✅ {detail}"})
+                else:
+                    all_warnings.append(detail)
+                    yield ("log", {"step": 5, "level": "warn", "message": f"⚠️ {detail}"})
+            except Exception as exc:
+                all_warnings.append(f"网关重载异常: {exc}")
+                yield ("log", {"step": 5, "level": "warn", "message": f"⚠️ 网关重载异常: {exc}"})
+        else:
+            yield ("log", {"step": 5, "level": "info", "message": "未配置网关 SSH 控制通道，跳过网关重载"})
+
+    yield _emit_step(
+        4,
+        "ok",
+        f"已发布 {manifest['short_sha']}" + (" · 代理网关已重载" if momo_reloaded else ""),
+    )
+    yield (
+        "result",
+        {
+            "passed": True,
+            "applied": True,
+            "commit_sha": manifest["commit_sha"],
+            "short_sha": manifest["short_sha"],
+            "published_at": manifest["published_at"],
+            "momo_reloaded": momo_reloaded,
+            "steps": steps_state,
+            "errors": all_errors,
+            "warnings": all_warnings,
+            "diff": diff,
+        },
+    )

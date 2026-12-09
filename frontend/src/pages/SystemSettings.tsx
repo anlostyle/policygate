@@ -1,0 +1,1458 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  AlertTriangle,
+  Check,
+  Compass,
+  Copy,
+  KeyRound,
+  Loader2,
+  Network,
+  Plus,
+  RefreshCw,
+  Server,
+  Shield,
+  Stethoscope,
+  Terminal,
+  Trash2,
+  Wand2,
+} from "lucide-react";
+import { api } from "../api/client";
+import { GatewayOverlayPanel, type GatewayOverlayFieldsPatch } from "../components/GatewayOverlayPanel";
+import { useToast } from "../components/ToastProvider";
+import type {
+  ConnAgentEntry,
+  DeploymentMode,
+  GatewayTestResponse,
+  OverlayPreset,
+  RuntimeSettingsResponse,
+  SSHSettingsResponse,
+  SSHTestResponse,
+  SettingSource,
+  UniFiTestResponse,
+} from "../types";
+import {
+  DEPLOYMENT_MODE_OPTIONS,
+  OVERLAY_PRESET_DEFAULTS,
+  RELOAD_CMD_PRESETS,
+  copyToClipboard,
+  extractHostFromUrl,
+  isLoopbackUrl,
+  sourceBadgeMeta,
+} from "../utils/settingsMeta";
+
+interface SystemSettingsProps {
+  onSettingsChanged: () => void | Promise<void>;
+  onOpenWizard: () => void;
+}
+
+function SourceBadge({ source }: { source?: SettingSource }) {
+  const meta = sourceBadgeMeta(source);
+  return (
+    <span
+      className="px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0"
+      style={{ background: meta.bg, color: meta.fg }}
+    >
+      {meta.label}
+    </span>
+  );
+}
+
+export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettingsProps) {
+  const { flash } = useToast();
+  const [loading, setLoading] = useState(true);
+  const [sources, setSources] = useState<Record<string, SettingSource>>({});
+
+  // Section 1: Basic & Mode
+  const [deploymentMode, setDeploymentMode] = useState<DeploymentMode>("pbr_router");
+  const [subBaseUrl, setSubBaseUrl] = useState("");
+  const [savingBasic, setSavingBasic] = useState(false);
+
+  // Section 2: Gateway Clash API & Overlay
+  const [gatewayApiUrl, setGatewayApiUrl] = useState("");
+  const [gatewaySecret, setGatewaySecret] = useState("");
+  const [gatewaySecretSet, setGatewaySecretSet] = useState(false);
+  const [clearGatewaySecret, setClearGatewaySecret] = useState(false);
+  const [savingGateway, setSavingGateway] = useState(false);
+  const [testingGateway, setTestingGateway] = useState(false);
+  const [gatewayTestRes, setGatewayTestRes] = useState<GatewayTestResponse | null>(null);
+
+  const [overlayPreset, setOverlayPreset] = useState<OverlayPreset>("openwrt_momo");
+  const [tproxyPort, setTproxyPort] = useState(7895);
+  const [dnsPort, setDnsPort] = useState(1053);
+  const [mixedPort, setMixedPort] = useState(7890);
+  const [clashApiListen, setClashApiListen] = useState("0.0.0.0:9095");
+  const [cacheFilePath, setCacheFilePath] = useState("/etc/momo/run/cache.db");
+  const [overlaySecretSet, setOverlaySecretSet] = useState(false);
+  const [savingOverlay, setSavingOverlay] = useState(false);
+
+  // Section 3: SSH & Key Management
+  const [routerSsh, setRouterSsh] = useState("");
+  const [reloadCmd, setReloadCmd] = useState("/etc/init.d/momo restart");
+  const [customReloadMode, setCustomReloadMode] = useState(false);
+  const [localCheckUrl, setLocalCheckUrl] = useState("http://127.0.0.1:9095/version");
+  const [sshInfo, setSshInfo] = useState<SSHSettingsResponse | null>(null);
+  const [savingSsh, setSavingSsh] = useState(false);
+  const [generatingKey, setGeneratingKey] = useState(false);
+  const [confirmRotate, setConfirmRotate] = useState(false);
+  const [testingSsh, setTestingSsh] = useState(false);
+  const [sshTestRes, setSshTestRes] = useState<SSHTestResponse | null>(null);
+  const [sshAuthTab, setSshAuthTab] = useState<"dropbear" | "openssh">("dropbear");
+
+  // Section 4: AdGuard Home
+  const [aghUrl, setAghUrl] = useState("");
+  const [aghUsername, setAghUsername] = useState("");
+  const [aghPassword, setAghPassword] = useState("");
+  const [aghPasswordSet, setAghPasswordSet] = useState(false);
+  const [aghConfigured, setAghConfigured] = useState(false);
+  const [aghSource, setAghSource] = useState<"file" | "env" | "none">("none");
+  const [testingAgh, setTestingAgh] = useState(false);
+  const [savingAgh, setSavingAgh] = useState(false);
+  const [deletingAgh, setDeletingAgh] = useState(false);
+  const [aghTestMsg, setAghTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // Section 5: Fetch Proxy, UniFi & conn-agents
+  const [subFetchProxy, setSubFetchProxy] = useState("");
+  const [connAgents, setConnAgents] = useState<ConnAgentEntry[]>([]);
+  const [savingIntegrations, setSavingIntegrations] = useState(false);
+
+  const [unifiUrl, setUnifiUrl] = useState("");
+  const [unifiApiKey, setUnifiApiKey] = useState("");
+  const [unifiHasKey, setUnifiHasKey] = useState(false);
+  const [unifiConfigured, setUnifiConfigured] = useState(false);
+  const [unifiSite, setUnifiSite] = useState("default");
+  const [unifiVerifySsl, setUnifiVerifySsl] = useState(false);
+  const [unifiSyncedCount, setUnifiSyncedCount] = useState(0);
+  const [testingUnifi, setTestingUnifi] = useState(false);
+  const [savingUnifi, setSavingUnifi] = useState(false);
+  const [deletingUnifi, setDeletingUnifi] = useState(false);
+  const [unifiTestRes, setUnifiTestRes] = useState<UniFiTestResponse | null>(null);
+
+  // Section 6: Diagnostics Parameters
+  const [diagDomestic, setDiagDomestic] = useState("www.baidu.com");
+  const [diagOverseas, setDiagOverseas] = useState("www.google.com");
+  const [diagDnsServer, setDiagDnsServer] = useState("");
+  const [diagPbrMode, setDiagPbrMode] = useState<"auto" | "on" | "off">("auto");
+  const [effectivePbr, setEffectivePbr] = useState(true);
+  const [savingDiag, setSavingDiag] = useState(false);
+
+  const applyRuntimeSettings = (data: RuntimeSettingsResponse) => {
+    setDeploymentMode(data.deployment_mode);
+    setSubBaseUrl(data.sub_base_url || "");
+    setGatewayApiUrl(data.gateway_api_url || "");
+    setGatewaySecretSet(data.gateway_api_secret_set);
+    setRouterSsh(data.router_ssh || "");
+    const nextReloadCmd = data.gateway_reload_cmd || "/etc/init.d/momo restart";
+    setReloadCmd(nextReloadCmd);
+    setCustomReloadMode(!RELOAD_CMD_PRESETS.some((p) => p.value === nextReloadCmd));
+    setLocalCheckUrl(data.gateway_local_check_url || "http://127.0.0.1:9095/version");
+    setSubFetchProxy(data.sub_fetch_proxy || "");
+    setConnAgents(data.conn_agents || []);
+    setDiagDomestic(data.diag_domestic_domain || "www.baidu.com");
+    setDiagOverseas(data.diag_overseas_domain || "www.google.com");
+    setDiagDnsServer(data.diag_dns_server || "");
+    setDiagPbrMode(
+      data.diag_pbr_probe_enabled === null
+        ? "auto"
+        : data.diag_pbr_probe_enabled
+        ? "on"
+        : "off"
+    );
+    setEffectivePbr(data.effective_diag_pbr_probe_enabled);
+    setSources(data.sources || {});
+  };
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [settings, overlay, ssh, dnsCfg, unifiCfg] = await Promise.all([
+        api.getRuntimeSettings(),
+        api.getGatewayOverlay(),
+        api.getSshSettings(),
+        api.getDnsConfig(),
+        api.getUnifiSettings(),
+      ]);
+
+      applyRuntimeSettings(settings);
+
+      setOverlayPreset(overlay.preset);
+      setTproxyPort(overlay.tproxy_port);
+      setDnsPort(overlay.dns_port);
+      setMixedPort(overlay.mixed_port);
+      setClashApiListen(overlay.clash_api_listen);
+      setCacheFilePath(overlay.cache_file_path);
+      setOverlaySecretSet(overlay.clash_api_secret_set);
+
+      setSshInfo(ssh);
+
+      setAghUrl(dnsCfg.url || "");
+      setAghUsername(dnsCfg.username || "");
+      setAghPasswordSet(dnsCfg.password_set);
+      setAghConfigured(dnsCfg.configured);
+      setAghSource(dnsCfg.source);
+
+      setUnifiUrl(unifiCfg.url || "");
+      setUnifiHasKey(unifiCfg.has_api_key);
+      setUnifiConfigured(unifiCfg.configured);
+      setUnifiSite(unifiCfg.site || "default");
+      setUnifiVerifySsl(Boolean(unifiCfg.verify_ssl));
+      setUnifiSyncedCount(unifiCfg.synced_count || 0);
+    } catch (ex) {
+      flash("error", `加载系统设置失败：${ex instanceof Error ? ex.message : String(ex)}`);
+    } finally {
+      setLoading(false);
+    }
+  }, [flash]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const gatewayHost = useMemo(() => extractHostFromUrl(gatewayApiUrl), [gatewayApiUrl]);
+  const loopbackHint = useMemo(() => isLoopbackUrl(subBaseUrl), [subBaseUrl]);
+
+  // ---------------- Handlers ----------------
+
+  const handleSaveBasic = async () => {
+    setSavingBasic(true);
+    try {
+      const updated = await api.updateRuntimeSettings({
+        deployment_mode: deploymentMode,
+        sub_base_url: subBaseUrl.trim(),
+      });
+      applyRuntimeSettings(updated);
+      await onSettingsChanged();
+      flash("ok", "基础运行模式与面板访问地址已保存并即时生效");
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setSavingBasic(false);
+    }
+  };
+
+  const handleTestGateway = async () => {
+    if (!gatewayApiUrl.trim()) {
+      flash("warn", "请先填写代理网关 Clash API 地址");
+      return;
+    }
+    setTestingGateway(true);
+    setGatewayTestRes(null);
+    try {
+      const res = await api.testGatewayConnection({
+        url: gatewayApiUrl.trim(),
+        secret: gatewaySecret || undefined,
+        use_saved_secret: !clearGatewaySecret && !gatewaySecret,
+      });
+      setGatewayTestRes(res);
+      if (res.ok) {
+        flash("ok", `网关连接成功：${res.version}（${res.latency_ms} ms）`);
+      } else {
+        flash("error", res.error || "网关连接测试失败");
+      }
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setTestingGateway(false);
+    }
+  };
+
+  const handleSaveGateway = async () => {
+    setSavingGateway(true);
+    try {
+      const payload: Record<string, unknown> = {
+        gateway_api_url: gatewayApiUrl.trim(),
+      };
+      if (clearGatewaySecret) {
+        payload.clear_gateway_api_secret = true;
+      } else if (gatewaySecret) {
+        payload.gateway_api_secret = gatewaySecret;
+      }
+      const updated = await api.updateRuntimeSettings(payload);
+      applyRuntimeSettings(updated);
+      setGatewaySecret("");
+      setClearGatewaySecret(false);
+      await onSettingsChanged();
+      flash("ok", "代理网关 Clash API 配置已保存并热生效");
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setSavingGateway(false);
+    }
+  };
+
+  const handleSelectOverlayPreset = (preset: Exclude<OverlayPreset, "custom">) => {
+    setOverlayPreset(preset);
+    const def = OVERLAY_PRESET_DEFAULTS[preset];
+    setTproxyPort(def.tproxy_port);
+    setDnsPort(def.dns_port);
+    setMixedPort(def.mixed_port);
+    setClashApiListen(def.clash_api_listen);
+    setCacheFilePath(def.cache_file_path);
+  };
+
+  const handleOverlayFieldsChange = (patch: GatewayOverlayFieldsPatch) => {
+    if (patch.preset !== undefined) setOverlayPreset(patch.preset);
+    if (patch.tproxyPort !== undefined) setTproxyPort(patch.tproxyPort);
+    if (patch.dnsPort !== undefined) setDnsPort(patch.dnsPort);
+    if (patch.mixedPort !== undefined) setMixedPort(patch.mixedPort);
+    if (patch.clashApiListen !== undefined) setClashApiListen(patch.clashApiListen);
+    if (patch.cacheFilePath !== undefined) setCacheFilePath(patch.cacheFilePath);
+  };
+
+  const handleSaveOverlay = async () => {
+    setSavingOverlay(true);
+    try {
+      const res = await api.updateGatewayOverlay({
+        preset: overlayPreset,
+        tproxy_port: Number(tproxyPort) || 7895,
+        dns_port: Number(dnsPort) || 1053,
+        mixed_port: Number(mixedPort) || 7890,
+        clash_api_listen: clashApiListen.trim(),
+        cache_file_path: cacheFilePath.trim(),
+        clash_api_secret: gatewaySecret || undefined,
+        clear_clash_api_secret: clearGatewaySecret,
+        sync_gateway_secret: true,
+      });
+      setOverlayPreset(res.preset);
+      setOverlaySecretSet(res.clash_api_secret_set);
+      if (gatewaySecret || clearGatewaySecret) {
+        setGatewaySecretSet(res.clash_api_secret_set);
+        setGatewaySecret("");
+        setClearGatewaySecret(false);
+      }
+      const refreshed = await api.getRuntimeSettings();
+      applyRuntimeSettings(refreshed);
+      await onSettingsChanged();
+      flash("ok", "已保存网关模板，下次编译/发布时立即生效");
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setSavingOverlay(false);
+    }
+  };
+
+  const handleSaveSshSettings = async () => {
+    setSavingSsh(true);
+    try {
+      const updated = await api.updateRuntimeSettings({
+        router_ssh: routerSsh.trim(),
+        gateway_reload_cmd: reloadCmd.trim() || "/etc/init.d/momo restart",
+        gateway_local_check_url: localCheckUrl.trim() || "http://127.0.0.1:9095/version",
+      });
+      applyRuntimeSettings(updated);
+      const sshRes = await api.getSshSettings();
+      setSshInfo(sshRes);
+      await onSettingsChanged();
+      flash("ok", "网关 SSH 控制参数已保存并即时生效");
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setSavingSsh(false);
+    }
+  };
+
+  const handleGenerateSshKey = async (rotate: boolean) => {
+    setGeneratingKey(true);
+    try {
+      const res = await api.generateSshKey(rotate);
+      setSshInfo(res);
+      setConfirmRotate(false);
+      flash("ok", rotate ? "已轮换面板 SSH 密钥对，请将新公钥更新至代理网关" : "已生成面板托管 SSH 密钥对（mode 0600）");
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setGeneratingKey(false);
+    }
+  };
+
+  const handleTestSsh = async () => {
+    if (!routerSsh.trim()) {
+      flash("warn", "请先填写网关 SSH 目标地址");
+      return;
+    }
+    setTestingSsh(true);
+    setSshTestRes(null);
+    try {
+      const res = await api.testSshConnection({ router_ssh: routerSsh.trim(), scan_host_key: true });
+      setSshTestRes(res);
+      if (res.ok) {
+        flash("ok", `SSH 连通正常（${res.latency_ms} ms）`);
+        const refreshed = await api.getSshSettings();
+        setSshInfo(refreshed);
+      } else {
+        flash("error", res.error || "SSH 连接测试失败");
+      }
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setTestingSsh(false);
+    }
+  };
+
+  const handleTestAgh = async () => {
+    if (!aghUrl.trim()) {
+      flash("warn", "请先填写 AdGuard Home 地址");
+      return;
+    }
+    setTestingAgh(true);
+    setAghTestMsg(null);
+    try {
+      const res = await api.testDnsConfig({
+        url: aghUrl.trim(),
+        username: aghUsername.trim(),
+        password: aghPassword || undefined,
+        use_saved_password: !aghPassword && aghPasswordSet,
+      });
+      if (res.ok) {
+        setAghTestMsg({ ok: true, text: `连接正常：AdGuard Home ${res.version || ""}（${res.latency_ms} ms）` });
+        flash("ok", "AdGuard Home 连接测试通过");
+      } else {
+        setAghTestMsg({ ok: false, text: res.error || "连接失败" });
+        flash("error", res.error || "AdGuard Home 连接失败");
+      }
+    } catch (ex) {
+      const msg = ex instanceof Error ? ex.message : String(ex);
+      setAghTestMsg({ ok: false, text: msg });
+      flash("error", msg);
+    } finally {
+      setTestingAgh(false);
+    }
+  };
+
+  const handleSaveAgh = async () => {
+    if (!aghUrl.trim()) {
+      flash("warn", "请先填写 AdGuard Home 地址");
+      return;
+    }
+    setSavingAgh(true);
+    try {
+      const res = await api.saveDnsConfig({
+        url: aghUrl.trim(),
+        username: aghUsername.trim(),
+        password: aghPassword || undefined,
+      });
+      setAghConfigured(res.configured);
+      setAghPasswordSet(res.password_set);
+      setAghSource(res.source);
+      setAghPassword("");
+      await onSettingsChanged();
+      flash("ok", "AdGuard Home 连接配置已保存并热生效");
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setSavingAgh(false);
+    }
+  };
+
+  const handleDeleteAgh = async () => {
+    setDeletingAgh(true);
+    try {
+      await api.deleteDnsConfig();
+      const fresh = await api.getDnsConfig();
+      setAghConfigured(fresh.configured);
+      setAghUrl(fresh.url || "");
+      setAghUsername(fresh.username || "");
+      setAghPassword("");
+      setAghPasswordSet(fresh.password_set);
+      setAghSource(fresh.source);
+      setAghTestMsg(null);
+      await onSettingsChanged();
+      flash("ok", "已移除 AdGuard Home 面板连接配置");
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setDeletingAgh(false);
+    }
+  };
+
+  const handleSaveProxyAndAgents = async () => {
+    setSavingIntegrations(true);
+    try {
+      const cleanedAgents = connAgents.filter((a) => a.name.trim() && a.url.trim());
+      const updated = await api.updateRuntimeSettings({
+        sub_fetch_proxy: subFetchProxy.trim(),
+        conn_agents: cleanedAgents,
+      });
+      applyRuntimeSettings(updated);
+      await onSettingsChanged();
+      flash("ok", "外部订阅拉取代理与容器探针配置已保存并热生效");
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setSavingIntegrations(false);
+    }
+  };
+
+  const handleTestUnifi = async () => {
+    if (!unifiUrl.trim()) {
+      flash("warn", "请先填写 UniFi 控制器地址");
+      return;
+    }
+    setTestingUnifi(true);
+    setUnifiTestRes(null);
+    try {
+      const res = await api.testUnifiSettings({
+        url: unifiUrl.trim(),
+        api_key: unifiApiKey || undefined,
+        use_saved_key: !unifiApiKey && unifiHasKey,
+        site: unifiSite.trim() || "default",
+        verify_ssl: unifiVerifySsl,
+      });
+      setUnifiTestRes(res);
+      if (res.ok) {
+        flash("ok", `UniFi 连接正常，发现 ${res.device_count} 条客户端设备记录`);
+      } else {
+        flash("error", res.error || "UniFi 连接测试失败");
+      }
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setTestingUnifi(false);
+    }
+  };
+
+  const handleSaveUnifi = async () => {
+    if (!unifiUrl.trim()) {
+      flash("warn", "请先填写 UniFi 控制器地址");
+      return;
+    }
+    setSavingUnifi(true);
+    try {
+      const res = await api.saveUnifiSettings({
+        url: unifiUrl.trim(),
+        api_key: unifiApiKey || undefined,
+        site: unifiSite.trim() || "default",
+        verify_ssl: unifiVerifySsl,
+      });
+      setUnifiConfigured(res.configured);
+      setUnifiHasKey(res.has_api_key);
+      setUnifiApiKey("");
+      await onSettingsChanged();
+      flash("ok", "UniFi 设备同步配置已保存（0600 权限，热生效）");
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setSavingUnifi(false);
+    }
+  };
+
+  const handleDeleteUnifi = async () => {
+    setDeletingUnifi(true);
+    try {
+      const res = await api.deleteUnifiSettings();
+      setUnifiConfigured(res.configured);
+      setUnifiUrl("");
+      setUnifiApiKey("");
+      setUnifiHasKey(false);
+      setUnifiSyncedCount(0);
+      setUnifiTestRes(null);
+      await onSettingsChanged();
+      flash("ok", "已移除 UniFi 设备同步配置");
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setDeletingUnifi(false);
+    }
+  };
+
+  const handleSaveDiag = async () => {
+    setSavingDiag(true);
+    try {
+      const updated = await api.updateRuntimeSettings({
+        diag_domestic_domain: diagDomestic.trim(),
+        diag_overseas_domain: diagOverseas.trim(),
+        diag_dns_server: diagDnsServer.trim(),
+        diag_pbr_probe_enabled: diagPbrMode === "auto" ? null : diagPbrMode === "on",
+      });
+      applyRuntimeSettings(updated);
+      await onSettingsChanged();
+      flash("ok", "链路体检参数已保存并即时生效");
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setSavingDiag(false);
+    }
+  };
+
+  const handleCopy = async (text: string, label: string) => {
+    await copyToClipboard(text);
+    flash("ok", `已复制${label}`);
+  };
+
+  if (loading) {
+    return (
+      <div className="pp-card p-8 text-center text-sm flex items-center justify-center gap-2" style={{ color: "var(--text-secondary)" }}>
+        <Loader2 size={16} className="animate-spin" /> 正在加载系统设置...
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-5">
+      {/* Page Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-lg sm:text-xl font-semibold m-0">系统设置</h2>
+          <p className="text-xs mt-1 mb-0" style={{ color: "var(--text-secondary)" }}>
+            所有设置保存后即时生效，无需重启容器；初始化引导中的每一项配置均可在此灵活调整。
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button type="button" className="pp-btn text-xs" onClick={() => void loadAll()}>
+            <RefreshCw size={13} /> 刷新状态
+          </button>
+          <button type="button" className="pp-btn pp-btn-primary text-xs" onClick={onOpenWizard}>
+            <Wand2 size={13} /> 重新打开安装引导
+          </button>
+        </div>
+      </div>
+
+      {/* ==================== Card 1: Basic & Deployment Mode ==================== */}
+      <section className="pp-card p-4 sm:p-5 space-y-4">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2">
+            <Compass size={16} style={{ color: "var(--accent)" }} />
+            <h3 className="text-sm font-semibold m-0">1. 基础与运行模式</h3>
+            <SourceBadge source={sources.deployment_mode} />
+          </div>
+          <button
+            type="button"
+            className="pp-btn pp-btn-primary text-xs"
+            disabled={savingBasic}
+            onClick={() => void handleSaveBasic()}
+          >
+            {savingBasic ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+            保存基础设置
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          {DEPLOYMENT_MODE_OPTIONS.map((opt) => {
+            const active = deploymentMode === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setDeploymentMode(opt.id)}
+                className="rounded-xl p-3.5 text-left cursor-pointer transition space-y-1.5"
+                style={{
+                  background: active ? "var(--accent-soft)" : "var(--surface-2)",
+                  border: `1.5px solid ${active ? "var(--accent)" : "var(--border)"}`,
+                }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold">{opt.title}</span>
+                  <span
+                    className="text-[10px] px-1.5 py-0.5 rounded font-semibold shrink-0"
+                    style={{
+                      background: active ? "var(--accent)" : "var(--chip)",
+                      color: active ? "#ffffff" : "var(--text-secondary)",
+                    }}
+                  >
+                    {opt.badge}
+                  </span>
+                </div>
+                <p className="text-[11px] m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                  {opt.summary}
+                </p>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="space-y-1.5 pt-2" style={{ borderTop: "1px solid var(--grid)" }}>
+          <div className="flex items-center gap-2">
+            <label className="text-xs font-semibold">面板对外访问地址（SUB_BASE_URL）</label>
+            <SourceBadge source={sources.sub_base_url} />
+          </div>
+          <input
+            type="text"
+            className="pp-input w-full mono"
+            placeholder="http://192.168.1.50:8080"
+            value={subBaseUrl}
+            onChange={(e) => setSubBaseUrl(e.target.value)}
+          />
+          {loopbackHint && (
+            <div
+              className="rounded-lg px-3 py-2 text-xs flex items-start gap-2"
+              style={{
+                background: "var(--warning-soft)",
+                color: "var(--warning-ink)",
+                border: "1px solid var(--warning)",
+              }}
+            >
+              <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+              <span>
+                检测到回环地址（localhost / 127.0.0.1），局域网设备与网关将无法直接拉取订阅，建议修改为宿主机局域网 IP。
+              </span>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* ==================== Card 2: Gateway & sing-box Overlay ==================== */}
+      <section className="pp-card p-4 sm:p-5 space-y-4">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2">
+            <Server size={16} style={{ color: "var(--accent)" }} />
+            <h3 className="text-sm font-semibold m-0">2. 代理网关与模板</h3>
+            {deploymentMode === "client_only" && (
+              <span className="pp-chip text-[11px]" style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}>
+                当前为纯客户端模式（网关暂未激活）
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              className="pp-btn text-xs"
+              disabled={testingGateway || !gatewayApiUrl.trim()}
+              onClick={() => void handleTestGateway()}
+            >
+              {testingGateway ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+              测试网关连接
+            </button>
+            <button
+              type="button"
+              className="pp-btn pp-btn-primary text-xs"
+              disabled={savingGateway}
+              onClick={() => void handleSaveGateway()}
+            >
+              {savingGateway ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+              保存网关连接
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <label className="text-xs font-medium">网关 Clash API 地址</label>
+              <SourceBadge source={sources.gateway_api_url} />
+            </div>
+            <input
+              type="text"
+              className="pp-input w-full mono"
+              placeholder="http://192.168.1.2:9095"
+              value={gatewayApiUrl}
+              onChange={(e) => setGatewayApiUrl(e.target.value)}
+            />
+          </div>
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <label className="text-xs font-medium">Clash API 密钥</label>
+              <SourceBadge source={sources.gateway_api_secret} />
+              {gatewaySecretSet && !clearGatewaySecret && (
+                <span className="text-[11px]" style={{ color: "var(--good-ink)" }}>
+                  已设置
+                </span>
+              )}
+            </div>
+            <input
+              type="password"
+              className="pp-input w-full mono"
+              placeholder={gatewaySecretSet ? "已保存（输入新密钥可覆盖）" : "留空表示无鉴权"}
+              value={gatewaySecret}
+              onChange={(e) => {
+                setGatewaySecret(e.target.value);
+                if (e.target.value) setClearGatewaySecret(false);
+              }}
+            />
+          </div>
+        </div>
+
+        {gatewaySecretSet && (
+          <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer" style={{ color: "var(--text-secondary)" }}>
+            <input
+              type="checkbox"
+              checked={clearGatewaySecret}
+              onChange={(e) => {
+                setClearGatewaySecret(e.target.checked);
+                if (e.target.checked) setGatewaySecret("");
+              }}
+            />
+            显式清空 Clash API 密钥（用于局域网无鉴权网关，保存时同步清空）
+          </label>
+        )}
+
+        {gatewayTestRes && (
+          <div
+            className="rounded-lg px-3 py-2 text-xs"
+            style={{
+              background: gatewayTestRes.ok ? "var(--good-soft)" : "var(--critical-soft)",
+              color: gatewayTestRes.ok ? "var(--good-ink)" : "var(--critical-ink)",
+              border: `1px solid ${gatewayTestRes.ok ? "var(--good)" : "var(--critical)"}`,
+            }}
+          >
+            {gatewayTestRes.ok
+              ? `连通正常：${gatewayTestRes.version}（耗时 ${gatewayTestRes.latency_ms} ms）`
+              : gatewayTestRes.error}
+          </div>
+        )}
+
+        {/* sing-box Overlay sub-panel */}
+        <GatewayOverlayPanel
+          title="sing-box 网关模板参数"
+          overlayPreset={overlayPreset}
+          tproxyPort={tproxyPort}
+          dnsPort={dnsPort}
+          mixedPort={mixedPort}
+          clashApiListen={clashApiListen}
+          cacheFilePath={cacheFilePath}
+          routerSsh={routerSsh}
+          savingOverlay={savingOverlay}
+          overlaySecretSet={overlaySecretSet}
+          showSecretBadge={true}
+          onSelectPreset={handleSelectOverlayPreset}
+          onFieldsChange={handleOverlayFieldsChange}
+          onSaveOverlay={handleSaveOverlay}
+        />
+      </section>
+
+      {/* ==================== Card 3: Gateway SSH & Key Management ==================== */}
+      <section className="pp-card p-4 sm:p-5 space-y-4">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2">
+            <Terminal size={16} style={{ color: "var(--accent)" }} />
+            <h3 className="text-sm font-semibold m-0">3. 网关 SSH 与密钥管理</h3>
+            {sshInfo && (
+              <span
+                className="pp-chip text-[11px]"
+                style={{
+                  background: sshInfo.active_key_source !== "none" ? "var(--good-soft)" : "var(--chip)",
+                  color: sshInfo.active_key_source !== "none" ? "var(--good-ink)" : "var(--text-muted)",
+                }}
+              >
+                {sshInfo.active_key_source === "managed"
+                  ? "生效密钥：面板托管 (/secrets/ssh)"
+                  : sshInfo.active_key_source === "legacy"
+                  ? "生效密钥：外部挂载 (/root/.ssh)"
+                  : "未生成 SSH 密钥"}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              className="pp-btn text-xs"
+              disabled={testingSsh || !routerSsh.trim()}
+              onClick={() => void handleTestSsh()}
+            >
+              {testingSsh ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+              测试 SSH 并更新 known_hosts
+            </button>
+            <button
+              type="button"
+              className="pp-btn pp-btn-primary text-xs"
+              disabled={savingSsh}
+              onClick={() => void handleSaveSshSettings()}
+            >
+              {savingSsh ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+              保存 SSH 设置
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <label className="text-xs font-medium">SSH 目标（ROUTER_SSH）</label>
+              <SourceBadge source={sources.router_ssh} />
+            </div>
+            <input
+              type="text"
+              className="pp-input w-full mono"
+              placeholder={gatewayHost ? `root@${gatewayHost}` : "root@192.168.1.2"}
+              value={routerSsh}
+              onChange={(e) => setRouterSsh(e.target.value)}
+            />
+          </div>
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <label className="text-xs font-medium">重载命令预设</label>
+              <SourceBadge source={sources.gateway_reload_cmd} />
+            </div>
+            <select
+              className="pp-input w-full"
+              value={customReloadMode ? "__custom__" : reloadCmd}
+              onChange={(e) => {
+                if (e.target.value === "__custom__") {
+                  setCustomReloadMode(true);
+                } else {
+                  setCustomReloadMode(false);
+                  setReloadCmd(e.target.value);
+                }
+              }}
+            >
+              {RELOAD_CMD_PRESETS.map((p) => (
+                <option key={p.value} value={p.value}>
+                  {p.label}
+                </option>
+              ))}
+              <option value="__custom__">自定义命令...</option>
+            </select>
+          </div>
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <label className="text-xs font-medium">网关本地健康检查地址</label>
+              <SourceBadge source={sources.gateway_local_check_url} />
+            </div>
+            <input
+              type="text"
+              className="pp-input w-full mono"
+              value={localCheckUrl}
+              onChange={(e) => setLocalCheckUrl(e.target.value)}
+            />
+          </div>
+        </div>
+
+        {customReloadMode && (
+          <div className="space-y-1">
+            <label className="block text-xs font-medium">自定义重载命令（GATEWAY_RELOAD_CMD）</label>
+            <input
+              type="text"
+              className="pp-input w-full mono"
+              placeholder="例如 /usr/local/bin/custom-reload.sh"
+              value={reloadCmd}
+              onChange={(e) => setReloadCmd(e.target.value)}
+            />
+          </div>
+        )}
+
+        {/* Key Management Box */}
+        <div
+          className="rounded-xl p-3.5 space-y-3"
+          style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="space-y-0.5 text-xs">
+              <div className="font-semibold flex items-center gap-1.5">
+                <KeyRound size={14} style={{ color: "var(--accent)" }} /> 面板托管 SSH 密钥对（ed25519）
+              </div>
+              <div className="text-[11px] mono" style={{ color: "var(--text-muted)" }}>
+                {sshInfo?.fingerprint
+                  ? `指纹：${sshInfo.fingerprint} · known_hosts 记录数：${sshInfo.known_hosts_count}`
+                  : `known_hosts 记录数：${sshInfo?.known_hosts_count ?? 0}`}
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              {!sshInfo?.has_managed_key ? (
+                <button
+                  type="button"
+                  className="pp-btn text-xs"
+                  disabled={generatingKey}
+                  onClick={() => void handleGenerateSshKey(false)}
+                >
+                  {generatingKey ? <Loader2 size={13} className="animate-spin" /> : <KeyRound size={13} />}
+                  一键生成 SSH 密钥
+                </button>
+              ) : confirmRotate ? (
+                <div className="flex items-center gap-1.5">
+                  <span className="text-xs" style={{ color: "var(--warning-ink)" }}>
+                    确认轮换？旧密钥将失效
+                  </span>
+                  <button
+                    type="button"
+                    className="pp-btn pp-btn-danger !py-1 !px-2 text-xs"
+                    disabled={generatingKey}
+                    onClick={() => void handleGenerateSshKey(true)}
+                  >
+                    确认轮换
+                  </button>
+                  <button
+                    type="button"
+                    className="pp-btn !py-1 !px-2 text-xs"
+                    onClick={() => setConfirmRotate(false)}
+                  >
+                    取消
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="pp-btn text-xs"
+                  onClick={() => setConfirmRotate(true)}
+                >
+                  轮换密钥
+                </button>
+              )}
+            </div>
+          </div>
+
+          {sshInfo?.public_key && (
+            <div className="space-y-2 text-xs">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span style={{ color: "var(--text-secondary)" }}>一键复制网关公钥写入命令：</span>
+                <div className="inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    className="px-2 py-0.5 rounded text-[11px] cursor-pointer"
+                    style={{
+                      background: sshAuthTab === "dropbear" ? "var(--accent-soft)" : "var(--surface-1)",
+                      color: sshAuthTab === "dropbear" ? "var(--accent)" : "var(--text-secondary)",
+                    }}
+                    onClick={() => setSshAuthTab("dropbear")}
+                  >
+                    OpenWrt Dropbear
+                  </button>
+                  <button
+                    type="button"
+                    className="px-2 py-0.5 rounded text-[11px] cursor-pointer"
+                    style={{
+                      background: sshAuthTab === "openssh" ? "var(--accent-soft)" : "var(--surface-1)",
+                      color: sshAuthTab === "openssh" ? "var(--accent)" : "var(--text-secondary)",
+                    }}
+                    onClick={() => setSshAuthTab("openssh")}
+                  >
+                    通用 OpenSSH
+                  </button>
+                  <button
+                    type="button"
+                    className="pp-btn !py-0.5 !px-2 text-[11px]"
+                    onClick={() => void handleCopy(sshInfo.public_key, "纯公钥")}
+                  >
+                    <Copy size={11} /> 复制公钥
+                  </button>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <code
+                  className="flex-1 mono text-[11px] p-2 rounded overflow-x-auto whitespace-nowrap"
+                  style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+                >
+                  {sshAuthTab === "dropbear" ? sshInfo.install_cmd_dropbear : sshInfo.install_cmd_openssh}
+                </code>
+                <button
+                  type="button"
+                  className="pp-btn !py-1.5 !px-2.5 text-xs shrink-0"
+                  onClick={() =>
+                    void handleCopy(
+                      sshAuthTab === "dropbear" ? sshInfo.install_cmd_dropbear : sshInfo.install_cmd_openssh,
+                      " SSH 授权命令"
+                    )
+                  }
+                >
+                  <Copy size={12} /> 复制命令
+                </button>
+              </div>
+            </div>
+          )}
+
+          {sshTestRes && (
+            <div
+              className="rounded-lg px-3 py-2 text-xs"
+              style={{
+                background: sshTestRes.ok ? "var(--good-soft)" : "var(--critical-soft)",
+                color: sshTestRes.ok ? "var(--good-ink)" : "var(--critical-ink)",
+                border: `1px solid ${sshTestRes.ok ? "var(--good)" : "var(--critical)"}`,
+              }}
+            >
+              {sshTestRes.ok
+                ? `SSH 连通正常（${sshTestRes.latency_ms} ms）${
+                    sshTestRes.host_key_saved ? " · 已写入 /secrets/ssh/known_hosts" : ""
+                  }${sshTestRes.singbox_version ? ` · ${sshTestRes.singbox_version}` : ""}`
+                : sshTestRes.error}
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* ==================== Card 4: DNS Service (AdGuard Home) ==================== */}
+      <section className="pp-card p-4 sm:p-5 space-y-4">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2">
+            <Shield size={16} style={{ color: "var(--accent)" }} />
+            <h3 className="text-sm font-semibold m-0">4. DNS 服务（AdGuard Home）</h3>
+            <span
+              className="pp-chip text-[11px]"
+              style={{
+                background: aghConfigured ? "var(--good-soft)" : "var(--chip)",
+                color: aghConfigured ? "var(--good-ink)" : "var(--text-muted)",
+              }}
+            >
+              {aghConfigured ? `已连接 (${aghSource === "file" ? "面板配置" : "环境变量"})` : "未配置"}
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            {aghSource === "file" && (
+              <button
+                type="button"
+                className="pp-btn pp-btn-danger text-xs"
+                disabled={deletingAgh}
+                onClick={() => void handleDeleteAgh()}
+              >
+                <Trash2 size={13} /> 移除配置
+              </button>
+            )}
+            <button
+              type="button"
+              className="pp-btn text-xs"
+              disabled={testingAgh || !aghUrl.trim()}
+              onClick={() => void handleTestAgh()}
+            >
+              {testingAgh ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+              测试连接
+            </button>
+            <button
+              type="button"
+              className="pp-btn pp-btn-primary text-xs"
+              disabled={savingAgh || !aghUrl.trim()}
+              onClick={() => void handleSaveAgh()}
+            >
+              {savingAgh ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+              保存 DNS 配置
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="space-y-1">
+            <label className="block text-xs font-medium">AdGuard Home 地址</label>
+            <input
+              type="text"
+              className="pp-input w-full mono"
+              placeholder="http://192.168.1.3:3000"
+              value={aghUrl}
+              onChange={(e) => setAghUrl(e.target.value)}
+            />
+          </div>
+          <div className="space-y-1">
+            <label className="block text-xs font-medium">用户名</label>
+            <input
+              type="text"
+              className="pp-input w-full"
+              placeholder="admin"
+              value={aghUsername}
+              onChange={(e) => setAghUsername(e.target.value)}
+            />
+          </div>
+          <div className="space-y-1">
+            <label className="block text-xs font-medium">密码</label>
+            <input
+              type="password"
+              className="pp-input w-full"
+              placeholder={aghPasswordSet ? "已保存（留空保留原密码）" : "选填"}
+              value={aghPassword}
+              onChange={(e) => setAghPassword(e.target.value)}
+            />
+          </div>
+        </div>
+
+        {aghTestMsg && (
+          <div
+            className="rounded-lg px-3 py-2 text-xs"
+            style={{
+              background: aghTestMsg.ok ? "var(--good-soft)" : "var(--critical-soft)",
+              color: aghTestMsg.ok ? "var(--good-ink)" : "var(--critical-ink)",
+              border: `1px solid ${aghTestMsg.ok ? "var(--good)" : "var(--critical)"}`,
+            }}
+          >
+            {aghTestMsg.text}
+          </div>
+        )}
+      </section>
+
+      {/* ==================== Card 5: Fetch Proxy & Optional Integrations ==================== */}
+      <section className="pp-card p-4 sm:p-5 space-y-5">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2">
+            <Network size={16} style={{ color: "var(--accent)" }} />
+            <h3 className="text-sm font-semibold m-0">5. 外部订阅代理与可选集成</h3>
+          </div>
+          <button
+            type="button"
+            className="pp-btn pp-btn-primary text-xs"
+            disabled={savingIntegrations}
+            onClick={() => void handleSaveProxyAndAgents()}
+          >
+            {savingIntegrations ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+            保存代理与探针
+          </button>
+        </div>
+
+        {/* Fetch Proxy */}
+        <div className="space-y-1.5">
+          <div className="flex items-center gap-2">
+            <label className="text-xs font-semibold">外部订阅拉取代理（SUB_FETCH_PROXY）</label>
+            <SourceBadge source={sources.sub_fetch_proxy} />
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              className="pp-input flex-1 min-w-[220px] mono"
+              placeholder="留空表示直连；例如 http://192.168.1.2:7890"
+              value={subFetchProxy}
+              onChange={(e) => setSubFetchProxy(e.target.value)}
+            />
+            {gatewayHost && (
+              <button
+                type="button"
+                className="pp-btn text-xs"
+                onClick={() => setSubFetchProxy(`http://${gatewayHost}:${mixedPort || 7890}`)}
+              >
+                填入网关代理 (:{mixedPort || 7890})
+              </button>
+            )}
+            {subFetchProxy && (
+              <button type="button" className="pp-btn text-xs" onClick={() => setSubFetchProxy("")}>
+                清空
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* UniFi */}
+        <div
+          className="rounded-xl p-4 space-y-3"
+          style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+        >
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold">UniFi 设备名称同步（unifi.env）</span>
+              <span
+                className="pp-chip text-[11px]"
+                style={{
+                  background: unifiConfigured ? "var(--good-soft)" : "var(--chip)",
+                  color: unifiConfigured ? "var(--good-ink)" : "var(--text-muted)",
+                }}
+              >
+                {unifiConfigured ? `已配置 · 已同步 ${unifiSyncedCount} 台` : "未配置"}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              {unifiConfigured && (
+                <button
+                  type="button"
+                  className="pp-btn pp-btn-danger text-xs"
+                  disabled={deletingUnifi}
+                  onClick={() => void handleDeleteUnifi()}
+                >
+                  <Trash2 size={13} /> 移除
+                </button>
+              )}
+              <button
+                type="button"
+                className="pp-btn text-xs"
+                disabled={testingUnifi || !unifiUrl.trim()}
+                onClick={() => void handleTestUnifi()}
+              >
+                {testingUnifi ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+                测试 UniFi
+              </button>
+              <button
+                type="button"
+                className="pp-btn pp-btn-primary text-xs"
+                disabled={savingUnifi || !unifiUrl.trim()}
+                onClick={() => void handleSaveUnifi()}
+              >
+                {savingUnifi ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+                保存 UniFi
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <input
+              type="text"
+              className="pp-input mono"
+              placeholder="https://192.168.1.1"
+              value={unifiUrl}
+              onChange={(e) => setUnifiUrl(e.target.value)}
+            />
+            <input
+              type="password"
+              className="pp-input mono"
+              placeholder={unifiHasKey ? "已保存 API Key（留空保留）" : "UniFi API Key"}
+              value={unifiApiKey}
+              onChange={(e) => setUnifiApiKey(e.target.value)}
+            />
+            <input
+              type="text"
+              className="pp-input mono"
+              placeholder="Site（默认 default）"
+              value={unifiSite}
+              onChange={(e) => setUnifiSite(e.target.value)}
+            />
+          </div>
+
+          <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer" style={{ color: "var(--text-secondary)" }}>
+            <input
+              type="checkbox"
+              checked={unifiVerifySsl}
+              onChange={(e) => setUnifiVerifySsl(e.target.checked)}
+            />
+            校验 UniFi HTTPS 证书（自签证书请保持不勾选）
+          </label>
+
+          {unifiTestRes && (
+            <div
+              className="rounded-lg px-3 py-2 text-xs"
+              style={{
+                background: unifiTestRes.ok ? "var(--good-soft)" : "var(--critical-soft)",
+                color: unifiTestRes.ok ? "var(--good-ink)" : "var(--critical-ink)",
+              }}
+            >
+              {unifiTestRes.ok
+                ? `连接正常：获取到 ${unifiTestRes.device_count} 台客户端记录（${unifiTestRes.latency_ms} ms）`
+                : unifiTestRes.error}
+            </div>
+          )}
+        </div>
+
+        {/* CONN_AGENTS */}
+        <div className="space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold">Docker 容器归属探针（CONN_AGENTS）</span>
+              <SourceBadge source={sources.conn_agents} />
+            </div>
+            <button
+              type="button"
+              className="pp-btn !py-1 !px-2 text-xs"
+              onClick={() => setConnAgents((prev) => [...prev, { name: "", url: "" }])}
+            >
+              <Plus size={12} /> 添加探针
+            </button>
+          </div>
+          {connAgents.length === 0 ? (
+            <div className="text-xs" style={{ color: "var(--text-muted)" }}>
+              未配置容器归属探针。点击「添加探针」可接入 Docker 宿主机上的 conn-agent 服务。
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {connAgents.map((agent, idx) => (
+                <div key={idx} className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    className="pp-input w-44 mono"
+                    placeholder="宿主机 IP（192.168.1.50）"
+                    value={agent.name}
+                    onChange={(e) =>
+                      setConnAgents((prev) =>
+                        prev.map((item, i) => (i === idx ? { ...item, name: e.target.value } : item))
+                      )
+                    }
+                  />
+                  <input
+                    type="text"
+                    className="pp-input flex-1 min-w-[200px] mono"
+                    placeholder="http://192.168.1.50:9105"
+                    value={agent.url}
+                    onChange={(e) =>
+                      setConnAgents((prev) =>
+                        prev.map((item, i) => (i === idx ? { ...item, url: e.target.value } : item))
+                      )
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="pp-btn pp-btn-danger !p-1.5"
+                    onClick={() => setConnAgents((prev) => prev.filter((_, i) => i !== idx))}
+                    aria-label="删除探针"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* ==================== Card 6: Diagnostics Parameters ==================== */}
+      <section className="pp-card p-4 sm:p-5 space-y-4">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2">
+            <Stethoscope size={16} style={{ color: "var(--accent)" }} />
+            <h3 className="text-sm font-semibold m-0">6. 链路体检参数</h3>
+          </div>
+          <button
+            type="button"
+            className="pp-btn pp-btn-primary text-xs"
+            disabled={savingDiag}
+            onClick={() => void handleSaveDiag()}
+          >
+            {savingDiag ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+            保存体检参数
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <label className="text-xs font-medium">国内对照域名</label>
+              <SourceBadge source={sources.diag_domestic_domain} />
+            </div>
+            <input
+              type="text"
+              className="pp-input w-full mono"
+              value={diagDomestic}
+              onChange={(e) => setDiagDomestic(e.target.value)}
+            />
+          </div>
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <label className="text-xs font-medium">海外对照域名</label>
+              <SourceBadge source={sources.diag_overseas_domain} />
+            </div>
+            <input
+              type="text"
+              className="pp-input w-full mono"
+              value={diagOverseas}
+              onChange={(e) => setDiagOverseas(e.target.value)}
+            />
+          </div>
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <label className="text-xs font-medium">DNS 探针地址（可选）</label>
+              <SourceBadge source={sources.diag_dns_server} />
+            </div>
+            <input
+              type="text"
+              className="pp-input w-full mono"
+              placeholder="留空自动使用 AdGuard Home / 系统 DNS"
+              value={diagDnsServer}
+              onChange={(e) => setDiagDnsServer(e.target.value)}
+            />
+          </div>
+        </div>
+
+        <div className="space-y-1.5 pt-2" style={{ borderTop: "1px solid var(--grid)" }}>
+          <div className="flex items-center gap-2 flex-wrap">
+            <label className="text-xs font-semibold">对称回程（pbr_return）探测模式</label>
+            <SourceBadge source={sources.diag_pbr_probe_enabled} />
+            <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+              当前实际状态：{effectivePbr ? "已开启" : "已关闭（体检时跳过）"}
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {(
+              [
+                { id: "auto", label: "跟随运行模式自动（推荐）" },
+                { id: "on", label: "强制开启" },
+                { id: "off", label: "强制关闭" },
+              ] as const
+            ).map((opt) => {
+              const active = diagPbrMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setDiagPbrMode(opt.id)}
+                  className="px-3 py-1.5 rounded-lg text-xs cursor-pointer transition"
+                  style={{
+                    background: active ? "var(--accent)" : "var(--surface-2)",
+                    color: active ? "#ffffff" : "var(--text-primary)",
+                    border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
+                    fontWeight: active ? 600 : 400,
+                  }}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}

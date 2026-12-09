@@ -1,0 +1,20 @@
+services:
+  conn-agent:
+    build: .
+    image: policygate-conn-agent:latest
+    container_name: conn-agent
+    restart: unless-stopped
+    network_mode: host
+    pid: host
+    cap_add:
+      - NET_ADMIN
+      - SYS_PTRACE
+    environment:
+      # Friendly display name shown in PolicyGate Traffic Dashboard (e.g. docker-host-1, nas)
+      HOST_LABEL: "${HOST_LABEL:-docker-host}"
+      # LAN IP of this Docker host (as seen by the proxy gateway)
+      HOST_IP: "${HOST_IP:-192.168.1.50}"
+      LISTEN_PORT: "${LISTEN_PORT:-9105}"
+      DOCKER_SOCK: /var/run/docker.sock
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro

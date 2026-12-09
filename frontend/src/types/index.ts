@@ -1,0 +1,1154 @@
+export interface RegionConfig {
+  name: string;
+  filter: string;
+  prefer?: string;
+}
+
+export interface SceneConfig {
+  name: string;
+  note?: string;
+  options: string[];
+}
+
+export interface SurgeOverride {
+  list?: string | string[];
+  domain?: string[];
+  domain_suffix?: string[];
+  domain_keyword?: string[];
+}
+
+export interface CustomRuleConfig {
+  behavior?: string;
+  format?: string;
+  urls?: {
+    singbox?: string;
+    clash?: string;
+    surge?: string;
+  };
+}
+
+export interface RouteRule {
+  tag?: string;
+  geosite?: string;
+  geoip?: string;
+  "geoip-lite"?: string;
+  domain?: string[];
+  domain_suffix?: string[];
+  domain_keyword?: string[];
+  custom?: CustomRuleConfig;
+  surge?: SurgeOverride;
+  to: string;
+  why?: string;
+}
+
+export interface DeviceConfig {
+  name: string;
+  clients: string[];
+  wg_conf: string;
+  note?: string;
+}
+
+export interface PolicyDocument {
+  version?: number;
+  settings?: { gh_proxy?: string; [k: string]: unknown };
+  regions: {
+    probe_interval?: string;
+    list: RegionConfig[];
+    auto_interval?: string;
+    auto_tolerance?: number;
+  };
+  scenes: SceneConfig[];
+  routes: RouteRule[];
+  final: string;
+  dns?: Record<string, unknown>;
+  devices?: Record<string, DeviceConfig>;
+}
+
+export interface ConflictFinding {
+  rule_index: number;
+  related_index: number | null;
+  severity: "error" | "warning";
+  code: string;
+  message: string;
+}
+
+export interface RouteMeta {
+  index: number;
+  surge_ok: boolean;
+  surge_source: string;
+}
+
+export interface PolicyResponse {
+  policy: PolicyDocument;
+  raw_yaml: string;
+  dirty: boolean;
+  has_live: boolean;
+  compile: {
+    ok: boolean;
+    errors: string[];
+    warnings: string[];
+    stats: {
+      regions: number;
+      scenes: number;
+      rules: number;
+      constraints: number;
+    };
+  };
+  conflicts: ConflictFinding[];
+  route_meta: RouteMeta[];
+  quick_add?: Record<string, unknown>;
+}
+
+export interface ClientRouteResolution {
+  exit: string;
+  chain: string[];
+  status: "ok" | "warn" | "error";
+  note: string;
+}
+
+export interface MatchingRulesetItem {
+  category: string;
+  domain_count: number;
+  broad: boolean;
+  match_type?: string;
+  matched_value?: string;
+  attrs?: string[];
+  in_policy: boolean;
+  route_index: number | null;
+  policy_expr?: string | null;
+  surge_list: string | null;
+  surge_builtin: boolean;
+  needs_explicit_surge: boolean;
+}
+
+export interface DomainTestResponse {
+  query: string;
+  domain: string;
+  index_backed?: boolean;
+  is_final_fallback: boolean;
+  match_confidence: "exact" | "geosite_exact" | "geosite_known" | "geosite_heuristic" | "final";
+  match_detail: string;
+  matched_rule: {
+    index: number;
+    ident: string;
+    kind: string;
+    to: string;
+    why: string;
+  } | null;
+  target: string;
+  chain: string[];
+  default_exit: string;
+  per_client: {
+    singbox: ClientRouteResolution;
+    clash: ClientRouteResolution;
+    surge: ClientRouteResolution;
+  };
+  available_inline_groups: {
+    tag: string;
+    to: string;
+    why: string;
+    count: number;
+  }[];
+  matching_rulesets?: {
+    specific: MatchingRulesetItem[];
+    broad: MatchingRulesetItem[];
+  };
+}
+
+export interface RulesetIndexStatus {
+  geosite_ready: boolean;
+  surge_ready: boolean;
+  refreshing: boolean;
+  geosite_categories: number;
+  geosite_domains: number;
+  geosite_size_bytes: number;
+  geosite_updated_at: string | null;
+  surge_lists: number;
+  surge_updated_at: string | null;
+  auto_refresh_enabled?: boolean;
+  auto_refresh_time?: string;
+  next_auto_refresh_at?: string | null;
+  last_error: string | null;
+}
+
+export interface RulesetSearchResponse {
+  query: string;
+  normalized_domain: string;
+  by_name: MatchingRulesetItem[];
+  by_content: {
+    specific: MatchingRulesetItem[];
+    broad: MatchingRulesetItem[];
+  };
+  index_ready: boolean;
+}
+
+export interface GeositePreviewResponse {
+  category: string;
+  base_category: string;
+  domain_count: number;
+  filtered_count: number;
+  broad: boolean;
+  breakdown: {
+    full: number;
+    suffix: number;
+    keyword: number;
+    regex: number;
+  };
+  domains: { type: string; value: string; attrs: string[] }[];
+  in_policy: boolean;
+  route_index: number | null;
+  surge_list: string | null;
+  surge_builtin: boolean;
+  needs_explicit_surge: boolean;
+}
+
+export interface SurgeVerifyResponse {
+  surge_list: string;
+  exists: boolean;
+  status: number;
+  url: string;
+  rule_count: number;
+  domain: string | null;
+  domain_matched: boolean | null;
+  matched_line: string | null;
+  sample_rules: string[];
+}
+
+export interface ProbeRulesetResponse {
+  kind: string;
+  category: string;
+  results: {
+    singbox: { ok: boolean; checks: { url: string; ok: boolean; status: number }[] };
+    clash: { ok: boolean; checks: { url: string; ok: boolean; status: number }[] };
+    surge: { ok: boolean; checks: { url: string; ok: boolean; status: number }[] };
+  };
+  suggested_surge_list: string | null;
+}
+
+export interface MaskedNode {
+  id: string;
+  tag: string;
+  type: "trojan" | "vless" | "shadowsocks" | "vmess" | "hysteria2" | "tuic" | "anytls";
+  proto_label: string;
+  server: string;
+  server_port: number;
+  enabled: boolean;
+  note: string;
+  tier: "standard" | "premium" | "bulk";
+  tags: string[];
+  security_mode: "tls" | "reality" | "none";
+  tls_enabled: boolean;
+  sni: string;
+  insecure: boolean;
+  alpn: string[];
+  fingerprint: string;
+  reality_enabled: boolean;
+  reality_public_key_preview: string;
+  reality_short_id: string;
+  flow: string;
+  method: string;
+  alter_id: number;
+  security: string;
+  transport_type: "" | "ws" | "grpc";
+  ws_path: string;
+  ws_host: string;
+  grpc_service_name: string;
+  has_secret: boolean;
+  secret_masked: string;
+  client_compat: {
+    singbox: boolean;
+    clash: boolean;
+    surge: boolean;
+  };
+  matched_regions: string[];
+}
+
+export interface RegionPreview {
+  name: string;
+  filter: string;
+  prefer: string;
+  matched_all: string[];
+  matched_surge: string[];
+}
+
+export interface NodesResponse {
+  nodes: MaskedNode[];
+  regions_preview: RegionPreview[];
+  devices: Record<string, DeviceConfig>;
+  subscription: {
+    has_token: boolean;
+    token_masked: string;
+    token_count: number;
+    legacy_enabled: boolean;
+    legacy_prefix_masked: string;
+  };
+}
+
+export interface SubscriptionLinksResponse {
+  revealed: boolean;
+  meta: NodesResponse["subscription"];
+  links: { label: string; target: string; device: string; url: string }[];
+  legacy_url: string;
+}
+
+export interface StructuredDiff {
+  has_changes: boolean;
+  has_live: boolean;
+  nodes_changed?: boolean;
+  rendered_changed_targets?: string[];
+  groups: {
+    added: { id: string; children: string[] }[];
+    removed: { id: string; children: string[] }[];
+    changed: { id: string; before: string[]; after: string[] }[];
+  };
+  rules: {
+    added: string[];
+    removed: string[];
+    order_changed: boolean;
+  };
+  final_changed: { before: string; after: string } | null;
+  yaml_diff: string;
+  sizes: {
+    singbox?: { draft: number; live: number | null };
+    clash?: { draft: number; live: number | null };
+    surge?: { draft: number; live: number | null };
+    devices?: Record<string, { draft: number; live: number | null }>;
+  };
+}
+
+export interface PipelineStep {
+  step: number;
+  title: string;
+  status: "pending" | "running" | "ok" | "warn" | "error" | "skipped";
+  detail: string;
+}
+
+export interface PipelineLog {
+  step: number;
+  level: "info" | "ok" | "warn" | "error";
+  message: string;
+}
+
+export interface PipelineResult {
+  passed: boolean;
+  applied: boolean;
+  no_changes?: boolean;
+  commit_sha?: string;
+  short_sha?: string;
+  published_at?: string;
+  momo_reloaded?: boolean;
+  steps: PipelineStep[];
+  errors: string[];
+  warnings: string[];
+  diff: StructuredDiff | null;
+}
+
+export interface HistoryCommit {
+  sha: string;
+  short_sha: string;
+  timestamp: string;
+  message: string;
+  is_live: boolean;
+}
+
+export type DeploymentMode = "pbr_router" | "side_router" | "client_only";
+
+export interface GatewayMetadata {
+  driver_name: string;
+  deployment_mode?: DeploymentMode;
+  base_url: string;
+  ws_base_url: string;
+  ssh_available: boolean;
+  pbr_probe_enabled?: boolean;
+  control_endpoint?: string;
+  phase2_stub?: boolean;
+}
+
+export interface FeatureFlags {
+  deployment_mode?: DeploymentMode;
+  iptv_enabled: boolean;
+  unifi_configured: boolean;
+  conn_agents_configured: boolean;
+  conn_agents_count?: number;
+  agh_configured: boolean;
+  vps_monitors_count: number;
+  home_wg_configured: boolean;
+  gateway_configured: boolean;
+  ssh_configured?: boolean;
+  sub_base_url?: string;
+  fetch_proxy_configured?: boolean;
+  setup_completed?: boolean;
+  needs_setup?: boolean;
+}
+
+export interface SystemStatus {
+  dirty: boolean;
+  has_live: boolean;
+  live: {
+    commit_sha: string;
+    short_sha: string;
+    published_at: string;
+    message: string;
+  } | null;
+  capabilities: {
+    node: boolean;
+    mihomo: boolean;
+    singbox: boolean;
+    router_ssh_configured: boolean;
+  };
+  gateway?: GatewayMetadata | null;
+  features?: FeatureFlags;
+}
+
+export interface IPTVStatus {
+  enabled?: boolean;
+  cached: boolean;
+  stale: boolean;
+  channel_count: number;
+  updated_at: string | null;
+  expires_at: string | null;
+  msd: string;
+  source_url: string;
+  last_error: string | null;
+  playlist_name?: string;
+  playlist_url?: string;
+  cache?: string;
+}
+
+// ---------------- External Subscriptions (外部订阅) ----------------
+
+export interface SubscriptionUserInfo {
+  upload?: number;
+  download?: number;
+  total?: number;
+  expire?: number;
+}
+
+export interface ExternalSubscription {
+  id: string;
+  name: string;
+  slug: string;
+  url_masked: string;
+  has_url: boolean;
+  enabled: boolean;
+  user_agent: string;
+  use_proxy: boolean;
+  exclude_regex: string;
+  include_regex: string;
+  name_prefix: string;
+  tier: "standard" | "premium" | "bulk";
+  tags: string[];
+  refresh_interval_hours: number;
+  auto_publish: boolean;
+  created_at?: string;
+  updated_at?: string;
+  userinfo: SubscriptionUserInfo | null;
+  format: string | null;
+  total_parsed: number;
+  enabled_count: number;
+  filtered_out_count: number;
+  skipped_unsupported_count: number;
+  skipped_reasons: Record<string, number>;
+  protocol_counts: Record<string, number>;
+  last_sync_at: string | null;
+  last_status: "ok" | "error" | "pending";
+  last_error: string | null;
+}
+
+export interface ExternalSubscriptionsResponse {
+  subscriptions: ExternalSubscription[];
+  fetch_proxy_configured: boolean;
+  subscription?: ExternalSubscription;
+  sync_result?: SubscriptionSyncResult | null;
+  results?: SubscriptionSyncResult[];
+}
+
+export interface SubscriptionSyncResult {
+  ok: boolean;
+  changed: boolean;
+  auto_published: boolean;
+  auto_publish_error?: string | null;
+  error?: string;
+  subscription: ExternalSubscription;
+}
+
+export interface SubscriptionNodePreview {
+  tag: string;
+  type: string;
+  proto_label: string;
+  server: string;
+  server_port: number;
+  transport_type: string;
+  has_obfs: boolean;
+  client_compat: {
+    singbox: boolean;
+    clash: boolean;
+    surge: boolean;
+  };
+  matched_regions: string[];
+}
+
+export interface SubscriptionNodesPreviewResponse {
+  subscription: ExternalSubscription | null;
+  nodes: SubscriptionNodePreview[];
+  total: number;
+}
+
+// ---------------- Live Runtime (Gateway Clash API) ----------------
+
+export interface RuntimeGroup {
+  name: string;
+  type: string;
+  category: "scene" | "region" | "utility" | "system";
+  now: string;
+  all: string[];
+  resolved_node: string;
+  delay: number | null;
+  alive: boolean;
+  selectable: boolean;
+}
+
+export interface RuntimeProxyLeaf {
+  name: string;
+  type: string;
+  delay: number | null;
+  alive: boolean;
+  last_tested_at: string | null;
+}
+
+export interface FailoverLogEntry {
+  timestamp: string;
+  level: "up" | "down" | "switch" | "info";
+  message: string;
+  raw: string;
+}
+
+export interface RuntimeOverview {
+  online: boolean;
+  version: string | null;
+  momo_api_url: string;
+  gateway_driver?: string;
+  deployment_mode?: DeploymentMode;
+  gateway_configured?: boolean;
+  groups: RuntimeGroup[];
+  proxies: Record<string, RuntimeProxyLeaf>;
+  connections_count: number;
+  upload_total: number;
+  download_total: number;
+  memory_bytes: number;
+  failover_logs: FailoverLogEntry[];
+  error: string | null;
+}
+
+export interface DelayTestResponse {
+  results: Record<string, { delay_ms: number | null; error?: string }>;
+}
+
+export interface ClashTrafficFrame {
+  up: number;
+  down: number;
+}
+
+export interface ClashMemoryFrame {
+  inuse: number;
+  oslimit?: number;
+}
+
+export interface ClashConnectionMetadata {
+  network?: string;
+  type?: string;
+  sourceIP?: string;
+  destinationIP?: string;
+  sourcePort?: string;
+  destinationPort?: string;
+  host?: string;
+  dnsMode?: string;
+  processPath?: string;
+}
+
+export interface ClashConnectionItem {
+  id: string;
+  metadata: ClashConnectionMetadata;
+  upload: number;
+  download: number;
+  start: string;
+  chains: string[];
+  rule: string;
+  rulePayload?: string;
+}
+
+export interface ClashConnectionsSnapshot {
+  downloadTotal: number;
+  uploadTotal: number;
+  memory?: number;
+  connections: ClashConnectionItem[] | null;
+}
+
+// ---------------- VPS Quota Monitor (KiwiVM / SolusVM) ----------------
+
+export interface VPSUsageSnapshot {
+  provider: "kiwivm" | "solusvm";
+  plan_bytes: number;
+  raw_used_bytes: number;
+  used_bytes: number;
+  remaining_bytes: number;
+  used_pct: number;
+  multiplier: number;
+  next_reset_ts: number;
+  next_reset_iso: string | null;
+  days_until_reset: number | null;
+  datacenter: string;
+  location: string;
+  plan: string;
+  hostname?: string;
+  suspended: boolean;
+  fetched_at: string;
+}
+
+export interface VPSMonitor {
+  id: string;
+  name: string;
+  node_name: string;
+  provider: "kiwivm" | "solusvm";
+  veid: string;
+  api_host: string;
+  has_api_key: boolean;
+  api_key_masked: string;
+  has_api_hash: boolean;
+  api_hash_masked: string;
+  warn_threshold_pct: number;
+  enabled: boolean;
+  created_at?: string;
+  updated_at?: string;
+  usage: VPSUsageSnapshot | null;
+  stale: boolean;
+  last_error: string | null;
+  status: "ok" | "warn" | "critical" | "suspended" | "error" | "pending" | "disabled";
+}
+
+export interface VPSMonitorsResponse {
+  monitors: VPSMonitor[];
+  monitor?: VPSMonitor;
+}
+
+export interface VPSTestResponse {
+  ok: boolean;
+  usage?: VPSUsageSnapshot;
+  error?: string;
+}
+
+// ---------------- Traffic Analytics & Container Attribution ----------------
+
+export type TrafficRange = "24h" | "7d" | "30d";
+export type TrafficScope = "all" | "proxy" | "direct" | "metered";
+
+export interface TrafficCollectorStatus {
+  enabled: boolean;
+  connected: boolean;
+  active_connections: number;
+  last_event_at: string | null;
+  last_flush_at: string | null;
+  total_flushes: number;
+  db_size_bytes: number;
+  agents_configured: number;
+  last_error: string | null;
+}
+
+export interface TrafficTrendPoint {
+  ts: number;
+  label: string;
+  upload_bytes: number;
+  download_bytes: number;
+  total_bytes: number;
+  metered_bytes: number;
+  other_proxy_bytes: number;
+  direct_bytes: number;
+  by_outbound: Record<string, number>;
+}
+
+export interface TrafficClientRow {
+  client_key: string;
+  source_ip: string;
+  container_host: string;
+  container_name: string;
+  display_name: string;
+  device_name: string;
+  device_source: "container" | "manual" | "unifi" | "wireguard" | "ip";
+  upload_bytes: number;
+  download_bytes: number;
+  total_bytes: number;
+  proxy_bytes: number;
+  metered_bytes: number;
+  conn_count: number;
+  top_outbound: string;
+  share_pct: number;
+}
+
+export interface TrafficDomainRow {
+  domain_root: string;
+  sample_host: string;
+  upload_bytes: number;
+  download_bytes: number;
+  total_bytes: number;
+  conn_count: number;
+  primary_scene: string;
+  primary_outbound: string;
+  primary_rule: string;
+  is_leak: boolean;
+  is_metered: boolean;
+  share_pct: number;
+}
+
+export interface TrafficOutboundRow {
+  outbound: string;
+  is_proxy: boolean;
+  is_metered: boolean;
+  tier: string;
+  tags: string[];
+  upload_bytes: number;
+  download_bytes: number;
+  total_bytes: number;
+  conn_count: number;
+  share_pct: number;
+}
+
+export interface TrafficSceneRow {
+  scene: string;
+  upload_bytes: number;
+  download_bytes: number;
+  total_bytes: number;
+  conn_count: number;
+  share_pct: number;
+}
+
+export interface TrafficSummaryResponse {
+  range: TrafficRange;
+  scope: TrafficScope;
+  filters: {
+    tier: string;
+    tag: string;
+    outbound: string;
+    client_key: string;
+    scene: string;
+  };
+  metered_nodes: string[];
+  available_tags: string[];
+  available_outbounds: string[];
+  bucket_sec: number;
+  kpis: {
+    total_bytes: number;
+    upload_bytes: number;
+    download_bytes: number;
+    conn_count: number;
+    proxy_bytes: number;
+    direct_bytes: number;
+    proxy_ratio_pct: number;
+    metered_bytes: number;
+    metered_ratio_pct: number;
+    top_client: {
+      client_key: string;
+      display_name: string;
+      source_ip: string;
+      container_host: string;
+      container_name: string;
+      total_bytes: number;
+    } | null;
+    top_domain: {
+      domain_root: string;
+      sample_host: string;
+      total_bytes: number;
+      primary_scene: string;
+      primary_outbound: string;
+    } | null;
+  };
+  trend: TrafficTrendPoint[];
+  clients: TrafficClientRow[];
+  domains: TrafficDomainRow[];
+  outbounds: TrafficOutboundRow[];
+  scenes: TrafficSceneRow[];
+  collector: TrafficCollectorStatus;
+}
+
+export interface LeakGeositeSuggestion {
+  category: string;
+  surge_list: string | null;
+  domain_count: number;
+  in_policy: boolean;
+}
+
+export interface TrafficLeakItem {
+  domain_root: string;
+  sample_host: string;
+  is_ip: boolean;
+  upload_bytes: number;
+  download_bytes: number;
+  total_bytes: number;
+  conn_count: number;
+  top_outbound: string;
+  top_client: string;
+  is_metered: boolean;
+  suggested_geosites: LeakGeositeSuggestion[];
+  broad_geosites: string[];
+}
+
+export interface TrafficLeaksResponse {
+  range: "24h" | "7d";
+  total_leak_bytes: number;
+  total_proxy_bytes: number;
+  leak_ratio_pct: number;
+  geosite_ready: boolean;
+  items: TrafficLeakItem[];
+}
+
+export interface QuotaForecastMonitor {
+  monitor_id: string;
+  name: string;
+  node_name: string;
+  provider: string;
+  status: string;
+  warn_threshold_pct: number;
+  plan_bytes: number;
+  used_bytes: number;
+  remaining_bytes: number;
+  used_pct: number;
+  multiplier: number;
+  days_until_reset: number | null;
+  next_reset_iso: string | null;
+  observed_7d_bytes: number;
+  daily_avg_bytes: number;
+  projected_used_bytes: number;
+  projected_pct: number;
+  will_exceed: boolean;
+  days_to_exhaust: number | null;
+  rate_source: "observed" | "cycle_average" | "none";
+  low_confidence: boolean;
+  sample_window_hours: number;
+  sample_window_label: string;
+  top_clients: { client_key: string; display_name: string; total_bytes: number; billed_bytes: number }[];
+  top_domains: { domain_root: string; sample_host: string; total_bytes: number; billed_bytes: number }[];
+}
+
+export interface QuotaForecastResponse {
+  monitors: QuotaForecastMonitor[];
+}
+
+export interface TrafficDeviceItem {
+  ip: string;
+  display_name: string;
+  source: "manual" | "unifi" | "wireguard" | "ip";
+  manual_alias: string;
+  manual_note: string;
+  unifi_name: string;
+  unifi_hostname: string;
+  mac: string;
+  wg_name: string;
+}
+
+export interface TrafficDevicesResponse {
+  devices: TrafficDeviceItem[];
+  unifi_configured: boolean;
+  unifi_synced_at: string | null;
+  unifi_count: number;
+  unifi_last_error: string | null;
+}
+
+export interface UniFiSyncResponse {
+  ok: boolean;
+  configured: boolean;
+  cached?: boolean;
+  synced_count: number;
+  updated_at: string | null;
+  error: string | null;
+}
+
+export interface ConnAgentHealth {
+  ip: string;
+  url: string;
+  online: boolean;
+  host_label: string;
+  host_ip: string;
+  containers_count: number;
+  bridge_ips_count: number;
+  mnt_ns_count: number;
+  bridge_cache_size: number;
+  host_cache_size: number;
+  ctnetlink_ok: boolean;
+  ctnetlink_events: number;
+  conntrack_source: string;
+  error: string | null;
+}
+
+export interface ConnAgentsResponse {
+  agents: ConnAgentHealth[];
+  collector: TrafficCollectorStatus;
+}
+
+export interface ConnectionEnrichmentItem {
+  source_ip: string;
+  device_name: string;
+  device_source: string;
+  container_host: string;
+  container_name: string;
+  container_mode: string;
+  display_label: string;
+}
+
+export interface EnrichConnectionsResponse {
+  results: Record<string, ConnectionEnrichmentItem>;
+}
+
+// ---------------- AdGuard Home DNS Management ----------------
+
+export interface DnsConfigResponse {
+  configured: boolean;
+  source: "file" | "env" | "none";
+  url: string;
+  username: string;
+  password_set: boolean;
+  timeout_seconds: number;
+}
+
+export interface DnsConfigTestResponse {
+  ok: boolean;
+  version: string | null;
+  running: boolean;
+  protection_enabled: boolean;
+  latency_ms: number;
+  error: string | null;
+}
+
+export interface DnsConfigDeleteResponse {
+  ok: boolean;
+  configured: boolean;
+  source: "file" | "env" | "none";
+}
+
+export interface DnsTopDomain {
+  domain: string;
+  count: number;
+}
+
+export interface DnsTopClient {
+  client: string;
+  count: number;
+  device_name: string;
+  device_source: string;
+}
+
+export interface DnsStatusResponse {
+  configured: boolean;
+  reachable: boolean;
+  version: string | null;
+  running: boolean;
+  protection_enabled: boolean;
+  filtering_enabled: boolean;
+  upstream_dns: string[];
+  fallback_dns: string[];
+  cache_enabled: boolean;
+  cache_optimistic: boolean;
+  aaaa_disabled: boolean;
+  num_dns_queries: number;
+  num_blocked_filtering: number;
+  avg_processing_time_ms: number;
+  cache_hit_ratio: number | null;
+  cache_hit_sample_size: number;
+  cache_hit_source: string | null;
+  top_queried_domains: DnsTopDomain[];
+  top_clients: DnsTopClient[];
+  error: string | null;
+}
+
+export interface DnsQuerylogItem {
+  time: string;
+  client: string;
+  device_name: string;
+  device_source: string;
+  domain: string;
+  query_type: string;
+  answers: string[];
+  elapsed_ms: number;
+  upstream: string;
+  cached: boolean;
+  status: string;
+  reason: string;
+  blocked?: boolean;
+  rule: string;
+}
+
+export type DnsQuerylogMode = "fast" | "deep";
+
+export interface DnsQuerylogResponse {
+  configured: boolean;
+  mode?: DnsQuerylogMode;
+  scanned_count?: number;
+  items: DnsQuerylogItem[];
+  oldest: string;
+}
+
+export interface DnsRewriteItem {
+  domain: string;
+  answer: string;
+  enabled: boolean;
+}
+
+export interface DnsRewritesResponse {
+  configured: boolean;
+  items: DnsRewriteItem[];
+}
+
+export interface DnsActionResponse {
+  ok: boolean;
+  enabled?: boolean;
+  fallback_used?: boolean;
+  item?: DnsRewriteItem;
+  message?: string;
+}
+
+// ---------------- Proxy Core Real-Time Logs ----------------
+
+export type LogLevel = "debug" | "info" | "warning" | "error" | "silent";
+
+export interface ClashLogFrame {
+  type: string;
+  payload: string;
+}
+
+// ---------------- One-Click Chain Diagnostics ----------------
+
+export type DiagnosticCheckStatus = "ok" | "warn" | "error" | "skipped";
+
+export interface DiagnosticCheckItem {
+  id: string;
+  title: string;
+  status: DiagnosticCheckStatus;
+  latency_ms: number;
+  summary: string;
+  details: Record<string, unknown>;
+}
+
+export interface DiagnosticsRunResponse {
+  status: "ok" | "warn" | "error";
+  checked_at: string;
+  total_latency_ms: number;
+  driver: string;
+  deployment_mode?: DeploymentMode;
+  checks: DiagnosticCheckItem[];
+}
+
+// ---------------- Setup Wizard & Hot-Reloadable System Settings ----------------
+
+export type SettingSource = "panel" | "env" | "default" | "overlay";
+
+export interface SetupStatusResponse {
+  setup_completed: boolean;
+  auto_detected_existing: boolean;
+  needs_setup: boolean;
+  deployment_mode: DeploymentMode;
+  has_live_policy: boolean;
+  has_nodes_or_subs: boolean;
+  gateway_configured: boolean;
+  agh_configured: boolean;
+  ssh_configured: boolean;
+}
+
+export interface ConnAgentEntry {
+  name: string;
+  url: string;
+}
+
+export interface RuntimeSettingsResponse {
+  setup_completed: boolean;
+  deployment_mode: DeploymentMode;
+  sub_base_url: string;
+  gateway_api_url: string;
+  gateway_api_secret_set: boolean;
+  router_ssh: string;
+  gateway_reload_cmd: string;
+  gateway_local_check_url: string;
+  sub_fetch_proxy: string;
+  conn_agents: ConnAgentEntry[];
+  diag_domestic_domain: string;
+  diag_overseas_domain: string;
+  diag_dns_server: string;
+  diag_pbr_probe_enabled: boolean | null;
+  effective_diag_pbr_probe_enabled: boolean;
+  sources: Record<string, SettingSource>;
+}
+
+export interface GatewayTestResponse {
+  ok: boolean;
+  version: string | null;
+  latency_ms: number;
+  status_code: number | null;
+  error: string | null;
+}
+
+export type OverlayPreset = "openwrt_momo" | "linux_singbox" | "custom";
+
+export interface GatewayOverlayResponse {
+  exists: boolean;
+  filename: string;
+  preset: OverlayPreset;
+  tproxy_port: number;
+  dns_port: number;
+  mixed_port: number;
+  clash_api_listen: string;
+  clash_api_secret_set: boolean;
+  cache_file_path: string;
+  client_overlay_exists: boolean;
+}
+
+export interface GatewayOverlayDetectResponse {
+  ok: boolean;
+  config_path: string | null;
+  preset: OverlayPreset | null;
+  tproxy_port: number | null;
+  dns_port: number | null;
+  mixed_port: number | null;
+  clash_api_listen: string | null;
+  clash_api_secret_set: boolean;
+  cache_file_path: string | null;
+  error: string | null;
+}
+
+export interface SSHSettingsResponse {
+  has_managed_key: boolean;
+  has_legacy_key: boolean;
+  active_key_source: "managed" | "legacy" | "none";
+  public_key: string;
+  fingerprint: string;
+  known_hosts_count: number;
+  router_ssh: string;
+  gateway_reload_cmd: string;
+  gateway_local_check_url: string;
+  install_cmd_dropbear: string;
+  install_cmd_openssh: string;
+}
+
+export interface SSHTestResponse {
+  ok: boolean;
+  ssh_ok: boolean;
+  host_key_saved: boolean;
+  singbox_version: string | null;
+  latency_ms: number;
+  active_key_source: "managed" | "legacy" | "none";
+  error: string | null;
+}
+
+export interface UniFiSettingsResponse {
+  configured: boolean;
+  url: string;
+  site: string;
+  verify_ssl: boolean;
+  has_api_key: boolean;
+  synced_count: number;
+  synced_at: string | null;
+  last_error: string | null;
+}
+
+export interface UniFiTestResponse {
+  ok: boolean;
+  device_count: number;
+  latency_ms: number;
+  error: string | null;
+}

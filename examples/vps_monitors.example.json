@@ -1,0 +1,14 @@
+{
+  "monitors": [
+    {
+      "id": "vps-example-1",
+      "name": "US Cloud VPS",
+      "node_name": "🇺🇲 US-Node-1",
+      "provider": "kiwivm",
+      "veid": "1234567",
+      "api_key": "private_CHANGE_ME",
+      "warn_threshold_pct": 80.0,
+      "enabled": true
+    }
+  ]
+}

@@ -1,0 +1,51 @@
+services:
+  policygate:
+    build: .
+    image: policygate:latest
+    container_name: policygate
+    restart: unless-stopped
+    ports:
+      # Web UI, API, and subscription delivery (/sub)
+      # To customize ports or extra networks, create a local `docker-compose.override.yml`
+      # (or set POLICYGATE_PORT in `.env`) instead of editing this tracked file.
+      - "${POLICYGATE_PORT:-8080}:8080"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATA_DIR: /data
+      SECRETS_DIR: /secrets
+      TZ: "${TZ:-Asia/Shanghai}"
+      SUB_BASE_URL: "${SUB_BASE_URL:-}"
+      GATEWAY_API_URL: "${GATEWAY_API_URL:-}"
+      GATEWAY_DRIVER: "${GATEWAY_DRIVER:-legacy_ssh}"
+      ROUTER_SSH: "${ROUTER_SSH:-}"
+      GATEWAY_RELOAD_CMD: "${GATEWAY_RELOAD_CMD:-}"
+      GATEWAY_LOCAL_CHECK_URL: "${GATEWAY_LOCAL_CHECK_URL:-}"
+      SUB_FETCH_PROXY: "${SUB_FETCH_PROXY:-}"
+      SUB_AUTO_REFRESH: "${SUB_AUTO_REFRESH:-1}"
+      GITHUB_PROXY_PREFIX: "${GITHUB_PROXY_PREFIX:-}"
+      AUTO_WARMUP_RULESETS: "${AUTO_WARMUP_RULESETS:-1}"
+      RULESET_AUTO_REFRESH: "${RULESET_AUTO_REFRESH:-1}"
+      RULESET_REFRESH_TIME: "${RULESET_REFRESH_TIME:-04:30}"
+      TRAFFIC_COLLECTOR_ENABLED: "${TRAFFIC_COLLECTOR_ENABLED:-1}"
+      CONN_AGENTS: "${CONN_AGENTS:-}"
+      ADMIN_AUTH_TOKEN: "${ADMIN_AUTH_TOKEN:-}"
+      LEGACY_SUB_PREFIX: "${LEGACY_SUB_PREFIX:-}"
+      AGH_URL: "${AGH_URL:-}"
+      AGH_TIMEOUT_SECONDS: "${AGH_TIMEOUT_SECONDS:-5}"
+      DIAG_DOMESTIC_DOMAIN: "${DIAG_DOMESTIC_DOMAIN:-}"
+      DIAG_OVERSEAS_DOMAIN: "${DIAG_OVERSEAS_DOMAIN:-}"
+      DIAG_DNS_SERVER: "${DIAG_DNS_SERVER:-}"
+      DIAG_PBR_PROBE_ENABLED: "${DIAG_PBR_PROBE_ENABLED:-}"
+      IPTV_MSD: "${IPTV_MSD:-}"
+      IPTV_SOURCE_URL: "${IPTV_SOURCE_URL:-}"
+      IPTV_PLAYLIST_NAME: "${IPTV_PLAYLIST_NAME:-playlist.m3u}"
+    volumes:
+      - ./data:/data
+      - ./secrets:/secrets
+      # Recommended SSH setup: generate & test the SSH keypair directly in the Web UI
+      # ("初始化引导" / "系统设置"), which stores id_ed25519 (0600) and writable known_hosts
+      # inside ./secrets/ssh with zero docker-compose edits required.
+      # Optional legacy migration only (put in docker-compose.override.yml):
+      # - ./secrets/ssh:/root/.ssh:ro

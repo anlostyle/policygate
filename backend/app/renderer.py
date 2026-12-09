@@ -1,0 +1,111 @@
+"""Renderer invoking Node.js render_bridge.js + generator.js for sing-box, Mihomo, and Surge."""
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+
+class RenderError(RuntimeError):
+    """Raised when Node.js render_bridge.js fails."""
+
+
+class Renderer:
+    def __init__(self, engine_dir: Path, node_bin: str = "node") -> None:
+        self.engine_dir = Path(engine_dir)
+        self.bridge_path = self.engine_dir / "render_bridge.js"
+        self.node_bin = node_bin
+
+    def _invoke(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not self.bridge_path.is_file():
+            raise RenderError(f"Missing render_bridge.js at {self.bridge_path}")
+        proc = subprocess.run(
+            [self.node_bin, str(self.bridge_path)],
+            input=json.dumps(payload, ensure_ascii=False),
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        if proc.returncode != 0:
+            raise RenderError(f"render_bridge.js failed (rc={proc.returncode}): {proc.stderr.strip()}")
+        data = json.loads(proc.stdout)
+        if not data.get("ok"):
+            raise RenderError(f"render_bridge.js returned error: {data}")
+        return data
+
+    def render(
+        self,
+        target: str,
+        rules_json: dict[str, Any],
+        proxies: list[dict[str, Any]],
+        overlay: dict[str, Any] | None = None,
+        home_wg: dict[str, Any] | None = None,
+        device: str = "",
+    ) -> str:
+        res = self._invoke({
+            "target": target.lower(),
+            "config": rules_json,
+            "proxies": proxies,
+            "overlay": overlay or {},
+            "home_wg": home_wg,
+            "device": device.lower() if device else "",
+        })
+        return str(res["content"])
+
+    def render_all(
+        self,
+        rules_json: dict[str, Any],
+        proxies: list[dict[str, Any]],
+        singbox_overlay: dict[str, Any] | None,
+        client_overlay: dict[str, Any] | None,
+        home_wg: dict[str, Any] | None,
+        devices: dict[str, Any] | None = None,
+    ) -> dict[str, str]:
+        """Render base singbox/clash/surge plus all per-device variants in one fast Node.js call."""
+        batch: list[dict[str, Any]] = [
+            {
+                "id": "singbox",
+                "target": "singbox",
+                "config": rules_json,
+                "proxies": proxies,
+                "overlay": singbox_overlay or {},
+            },
+            {
+                "id": "clash",
+                "target": "clash",
+                "config": rules_json,
+                "proxies": proxies,
+                "overlay": client_overlay or {},
+            },
+            {
+                "id": "surge",
+                "target": "surge",
+                "config": rules_json,
+                "proxies": proxies,
+                "overlay": client_overlay or {},
+            },
+        ]
+
+        seen_device_jobs: set[tuple[str, str]] = set()
+        for dev_id, meta in (devices or {}).items():
+            if not isinstance(meta, dict):
+                continue
+            for client_name in meta.get("clients") or []:
+                tgt = "surge" if str(client_name).lower() == "surge" else "clash"
+                key = (dev_id.lower(), tgt)
+                if key in seen_device_jobs:
+                    continue
+                seen_device_jobs.add(key)
+                batch.append({
+                    "id": f"device:{key[0]}:{tgt}",
+                    "target": tgt,
+                    "config": rules_json,
+                    "proxies": proxies,
+                    "overlay": client_overlay or {},
+                    "home_wg": home_wg,
+                    "device": key[0],
+                })
+
+        res = self._invoke({"batch": batch})
+        return {k: str(v) for k, v in res["results"].items()}

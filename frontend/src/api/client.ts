@@ -1,0 +1,544 @@
+import type {
+  ExternalSubscriptionsResponse,
+  ClashConnectionsSnapshot,
+  ConnAgentEntry,
+  ConnAgentsResponse,
+  DelayTestResponse,
+  DeploymentMode,
+  DiagnosticsRunResponse,
+  DnsActionResponse,
+  DnsConfigDeleteResponse,
+  DnsConfigResponse,
+  DnsConfigTestResponse,
+  DnsQuerylogResponse,
+  DnsRewriteItem,
+  DnsRewritesResponse,
+  DnsStatusResponse,
+  DomainTestResponse,
+  EnrichConnectionsResponse,
+  FeatureFlags,
+  GatewayOverlayDetectResponse,
+  GatewayOverlayResponse,
+  GatewayTestResponse,
+  GeositePreviewResponse,
+  HistoryCommit,
+  IPTVStatus,
+  NodesResponse,
+  OverlayPreset,
+  PipelineLog,
+  PipelineResult,
+  PipelineStep,
+  PolicyDocument,
+  PolicyResponse,
+  ProbeRulesetResponse,
+  QuotaForecastResponse,
+  RulesetIndexStatus,
+  RulesetSearchResponse,
+  RuntimeOverview,
+  RuntimeSettingsResponse,
+  SSHSettingsResponse,
+  SSHTestResponse,
+  SetupStatusResponse,
+  StructuredDiff,
+  SubscriptionLinksResponse,
+  SubscriptionNodesPreviewResponse,
+  SubscriptionSyncResult,
+  SurgeVerifyResponse,
+  SystemStatus,
+  TrafficDevicesResponse,
+  TrafficLeaksResponse,
+  TrafficRange,
+  TrafficScope,
+  TrafficSummaryResponse,
+  UniFiSettingsResponse,
+  UniFiSyncResponse,
+  UniFiTestResponse,
+  VPSMonitorsResponse,
+  VPSTestResponse,
+} from "../types";
+
+async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers || {}),
+    },
+  });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const err = await res.json();
+      msg = typeof err.detail === "string" ? err.detail : JSON.stringify(err.detail || err);
+    } catch {
+      msg = await res.text();
+    }
+    throw new Error(msg);
+  }
+  if (res.status === 204) {
+    return undefined as T;
+  }
+  const text = await res.text();
+  if (!text) return undefined as T;
+  return JSON.parse(text) as T;
+}
+
+export const api = {
+  getStatus: () => req<SystemStatus>("/api/status"),
+  getFeatures: () => req<FeatureFlags>("/api/features"),
+
+  // Policy
+  getPolicy: () => req<PolicyResponse>("/api/policy"),
+  savePolicy: (policy: PolicyDocument) =>
+    req<PolicyResponse>("/api/policy", {
+      method: "PUT",
+      body: JSON.stringify({ policy }),
+    }),
+  saveRawYaml: (raw_yaml: string) =>
+    req<PolicyResponse>("/api/policy", {
+      method: "PUT",
+      body: JSON.stringify({ raw_yaml }),
+    }),
+  resetDraft: () => req<PolicyResponse>("/api/policy/reset-draft", { method: "POST" }),
+  testDomain: (query: string) =>
+    req<DomainTestResponse>("/api/policy/test-domain", {
+      method: "POST",
+      body: JSON.stringify({ query }),
+    }),
+  quickAdd: (payload: Record<string, unknown>) =>
+    req<PolicyResponse>("/api/policy/quick-add", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  probeRuleset: (payload: { kind: string; category: string; surge_list?: string | string[] }) =>
+    req<ProbeRulesetResponse>("/api/policy/probe-ruleset", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  // Ruleset Index
+  getRulesetsStatus: () => req<RulesetIndexStatus>("/api/rulesets/status"),
+  refreshRulesets: () => req<RulesetIndexStatus>("/api/rulesets/refresh", { method: "POST" }),
+  searchRulesets: (q: string, limit = 20) =>
+    req<RulesetSearchResponse>(`/api/rulesets/search?q=${encodeURIComponent(q)}&limit=${limit}`),
+  previewGeosite: (category: string, q = "", limit = 60) =>
+    req<GeositePreviewResponse>(
+      `/api/rulesets/geosite/${encodeURIComponent(category)}?q=${encodeURIComponent(q)}&limit=${limit}`
+    ),
+  verifySurgeList: (surge_list: string, domain?: string) =>
+    req<SurgeVerifyResponse>("/api/rulesets/verify-surge", {
+      method: "POST",
+      body: JSON.stringify({ surge_list, domain: domain || undefined }),
+    }),
+
+  // Nodes
+  listNodes: () => req<NodesResponse>("/api/nodes"),
+  importNodeUris: (uris: string) =>
+    req<NodesResponse>("/api/nodes/import-uri", {
+      method: "POST",
+      body: JSON.stringify({ uris }),
+    }),
+  createNode: (payload: Record<string, unknown>) =>
+    req<NodesResponse>("/api/nodes", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateNode: (id: string, payload: Record<string, unknown>) =>
+    req<NodesResponse>(`/api/nodes/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  toggleNode: (id: string, enabled: boolean) =>
+    req<NodesResponse>(`/api/nodes/${id}/toggle`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled }),
+    }),
+  reorderNodes: (ids: string[]) =>
+    req<NodesResponse>("/api/nodes/reorder", {
+      method: "POST",
+      body: JSON.stringify({ ids }),
+    }),
+  deleteNode: (id: string) =>
+    req<NodesResponse>(`/api/nodes/${id}`, { method: "DELETE" }),
+  getSubscriptionLinks: (reveal = false) =>
+    req<SubscriptionLinksResponse>(`/api/nodes/subscription-links?reveal=${reveal ? "true" : "false"}`),
+
+  // External Subscriptions
+  listSubscriptions: () => req<ExternalSubscriptionsResponse>("/api/subscriptions"),
+  createSubscription: (payload: Record<string, unknown>) =>
+    req<ExternalSubscriptionsResponse>("/api/subscriptions", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateSubscription: (subId: string, payload: Record<string, unknown>) =>
+    req<ExternalSubscriptionsResponse>(`/api/subscriptions/${encodeURIComponent(subId)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteSubscription: (subId: string) =>
+    req<ExternalSubscriptionsResponse>(`/api/subscriptions/${encodeURIComponent(subId)}`, {
+      method: "DELETE",
+    }),
+  syncSubscription: (subId: string) =>
+    req<SubscriptionSyncResult & ExternalSubscriptionsResponse>(
+      `/api/subscriptions/${encodeURIComponent(subId)}/sync`,
+      { method: "POST" }
+    ),
+  syncAllSubscriptions: () =>
+    req<ExternalSubscriptionsResponse>("/api/subscriptions/sync-all", { method: "POST" }),
+  previewSubscriptionNodes: (subId: string) =>
+    req<SubscriptionNodesPreviewResponse>(`/api/subscriptions/${encodeURIComponent(subId)}/nodes`),
+
+  // IPTV
+  getIptvStatus: () => req<IPTVStatus>("/api/iptv/status"),
+  refreshIptv: () => req<IPTVStatus>("/api/iptv/refresh", { method: "POST" }),
+
+  // Live Runtime & Clash Same-Origin Proxy
+  getRuntimeOverview: () => req<RuntimeOverview>("/api/runtime/overview"),
+  testProxyDelays: (names: string[], url?: string, timeout_ms?: number) =>
+    req<DelayTestResponse>("/api/runtime/delay-test", {
+      method: "POST",
+      body: JSON.stringify({
+        names,
+        ...(url ? { url } : {}),
+        ...(timeout_ms ? { timeout_ms } : {}),
+      }),
+    }),
+  selectClashProxy: (groupName: string, targetName: string) =>
+    req<void>(`/api/clash/proxies/${encodeURIComponent(groupName)}`, {
+      method: "PUT",
+      body: JSON.stringify({ name: targetName }),
+    }),
+  getClashConnections: () => req<ClashConnectionsSnapshot>("/api/clash/connections"),
+  closeClashConnection: (id: string) =>
+    req<void>(`/api/clash/connections/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  closeAllClashConnections: () =>
+    req<void>("/api/clash/connections", { method: "DELETE" }),
+
+  // VPS Traffic Quota Monitor (KiwiVM / SolusVM)
+  listVpsMonitors: () => req<VPSMonitorsResponse>("/api/vps/monitors"),
+  createVpsMonitor: (payload: Record<string, unknown>) =>
+    req<VPSMonitorsResponse>("/api/vps/monitors", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateVpsMonitor: (id: string, payload: Record<string, unknown>) =>
+    req<VPSMonitorsResponse>(`/api/vps/monitors/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteVpsMonitor: (id: string) =>
+    req<VPSMonitorsResponse>(`/api/vps/monitors/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  refreshVpsMonitors: (monitor_id?: string) =>
+    req<VPSMonitorsResponse>("/api/vps/refresh", {
+      method: "POST",
+      body: JSON.stringify(monitor_id ? { monitor_id } : {}),
+    }),
+  testVpsMonitor: (payload: Record<string, unknown>) =>
+    req<VPSTestResponse>("/api/vps/test", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  // Traffic Analytics, Leaks Audit, Quota Forecast, Devices & Container Attribution
+  getTrafficSummary: (params: {
+    range: TrafficRange;
+    scope: TrafficScope;
+    tier?: string;
+    tag?: string;
+    outbound?: string;
+    client_key?: string;
+    scene?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    qs.set("range", params.range);
+    qs.set("scope", params.scope);
+    if (params.tier) qs.set("tier", params.tier);
+    if (params.tag) qs.set("tag", params.tag);
+    if (params.outbound) qs.set("outbound", params.outbound);
+    if (params.client_key) qs.set("client_key", params.client_key);
+    if (params.scene) qs.set("scene", params.scene);
+    return req<TrafficSummaryResponse>(`/api/traffic/summary?${qs.toString()}`);
+  },
+  getTrafficLeaks: (range: "24h" | "7d" = "24h") =>
+    req<TrafficLeaksResponse>(`/api/traffic/leaks?range=${encodeURIComponent(range)}`),
+  getQuotaForecast: () => req<QuotaForecastResponse>("/api/traffic/quota-forecast"),
+  listTrafficDevices: () => req<TrafficDevicesResponse>("/api/traffic/devices"),
+  setDeviceAlias: (ip: string, alias: string, note = "") =>
+    req<TrafficDevicesResponse>(`/api/traffic/devices/${encodeURIComponent(ip)}`, {
+      method: "PUT",
+      body: JSON.stringify({ alias, note }),
+    }),
+  deleteDeviceAlias: (ip: string) =>
+    req<TrafficDevicesResponse>(`/api/traffic/devices/${encodeURIComponent(ip)}`, {
+      method: "DELETE",
+    }),
+  syncUnifiDevices: () => req<UniFiSyncResponse>("/api/traffic/devices/sync-unifi", { method: "POST" }),
+  getConnAgents: () => req<ConnAgentsResponse>("/api/traffic/agents"),
+  enrichConnections: (
+    connections: {
+      id: string;
+      network?: string;
+      sourceIP?: string;
+      sourcePort?: string | number;
+      destinationIP?: string;
+      destinationPort?: string | number;
+    }[]
+  ) =>
+    req<EnrichConnectionsResponse>("/api/traffic/enrich-connections", {
+      method: "POST",
+      body: JSON.stringify({ connections }),
+    }),
+
+  // Publish & History
+  getPublishDiff: () =>
+    req<{
+      dirty: boolean;
+      compile_ok: boolean;
+      compile_errors: string[];
+      compile_warnings: string[];
+      diff: StructuredDiff;
+      live: SystemStatus["live"];
+    }>("/api/publish/diff"),
+  listHistory: () =>
+    req<{ commits: HistoryCommit[]; live: SystemStatus["live"] }>("/api/history"),
+  getHistoryDetail: (sha: string) =>
+    req<{ sha: string; policy_yaml: string; diff_vs_live: StructuredDiff }>(`/api/history/${sha}`),
+  rollbackHistory: (sha: string, auto_publish: boolean, reload_momo = false) =>
+    req<{ ok: boolean; published: boolean; message?: string; short_sha?: string }>(
+      `/api/history/${sha}/rollback`,
+      {
+        method: "POST",
+        body: JSON.stringify({ auto_publish, reload_momo }),
+      }
+    ),
+
+  // AdGuard Home DNS Management
+  getDnsConfig: () => req<DnsConfigResponse>("/api/dns/config"),
+  testDnsConfig: (payload: {
+    url: string;
+    username?: string;
+    password?: string;
+    timeout_seconds?: number;
+    use_saved_password?: boolean;
+  }) =>
+    req<DnsConfigTestResponse>("/api/dns/config/test", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  saveDnsConfig: (payload: {
+    url: string;
+    username?: string;
+    password?: string;
+    clear_password?: boolean;
+    timeout_seconds?: number;
+  }) =>
+    req<DnsConfigResponse>("/api/dns/config", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteDnsConfig: () => req<DnsConfigDeleteResponse>("/api/dns/config", { method: "DELETE" }),
+  getDnsStatus: () => req<DnsStatusResponse>("/api/dns/status"),
+  getDnsQuerylog: (params?: {
+    search?: string;
+    response_status?: string;
+    limit?: number;
+    older_than?: string;
+    client?: string;
+    mode?: "fast" | "deep";
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.search) qs.set("search", params.search);
+    if (params?.response_status) qs.set("response_status", params.response_status);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    if (params?.older_than) qs.set("older_than", params.older_than);
+    if (params?.client) qs.set("client", params.client);
+    if (params?.mode) qs.set("mode", params.mode);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return req<DnsQuerylogResponse>(`/api/dns/querylog${suffix}`);
+  },
+  listDnsRewrites: () => req<DnsRewritesResponse>("/api/dns/rewrites"),
+  addDnsRewrite: (payload: DnsRewriteItem) =>
+    req<DnsActionResponse>("/api/dns/rewrites", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateDnsRewrite: (target: DnsRewriteItem, update: DnsRewriteItem) =>
+    req<DnsActionResponse>("/api/dns/rewrites", {
+      method: "PUT",
+      body: JSON.stringify({ target, update }),
+    }),
+  deleteDnsRewrite: (domain: string, answer: string) =>
+    req<DnsActionResponse>("/api/dns/rewrites", {
+      method: "DELETE",
+      body: JSON.stringify({ domain, answer }),
+    }),
+  clearDnsCache: () => req<DnsActionResponse>("/api/dns/cache/clear", { method: "POST" }),
+  setDnsProtection: (enabled: boolean) =>
+    req<DnsActionResponse>("/api/dns/protection", {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }),
+
+  // One-Click Chain Diagnostics
+  runDiagnostics: () => req<DiagnosticsRunResponse>("/api/diagnostics/run", { method: "POST" }),
+
+  // Setup Wizard & Hot-Reloadable System Settings
+  getSetupStatus: () => req<SetupStatusResponse>("/api/setup/status"),
+  completeSetup: (payload?: { deployment_mode?: DeploymentMode; sub_base_url?: string }) =>
+    req<SetupStatusResponse>("/api/setup/complete", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  getRuntimeSettings: () => req<RuntimeSettingsResponse>("/api/settings"),
+  updateRuntimeSettings: (payload: {
+    setup_completed?: boolean;
+    deployment_mode?: DeploymentMode;
+    sub_base_url?: string;
+    gateway_api_url?: string;
+    gateway_api_secret?: string;
+    clear_gateway_api_secret?: boolean;
+    router_ssh?: string;
+    gateway_reload_cmd?: string;
+    gateway_local_check_url?: string;
+    sub_fetch_proxy?: string;
+    conn_agents?: ConnAgentEntry[];
+    diag_domestic_domain?: string;
+    diag_overseas_domain?: string;
+    diag_dns_server?: string;
+    diag_pbr_probe_enabled?: boolean | null;
+  }) =>
+    req<RuntimeSettingsResponse>("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  testGatewayConnection: (payload: { url?: string; secret?: string; use_saved_secret?: boolean }) =>
+    req<GatewayTestResponse>("/api/settings/gateway/test", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getGatewayOverlay: () => req<GatewayOverlayResponse>("/api/settings/gateway/overlay"),
+  detectGatewayOverlay: (payload?: { router_ssh?: string }) =>
+    req<GatewayOverlayDetectResponse>("/api/settings/gateway/overlay/detect", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  updateGatewayOverlay: (payload: {
+    preset: OverlayPreset;
+    tproxy_port: number;
+    dns_port: number;
+    mixed_port: number;
+    clash_api_listen: string;
+    cache_file_path: string;
+    clash_api_secret?: string;
+    clear_clash_api_secret?: boolean;
+    sync_gateway_secret?: boolean;
+  }) =>
+    req<GatewayOverlayResponse>("/api/settings/gateway/overlay", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  getSshSettings: () => req<SSHSettingsResponse>("/api/settings/ssh"),
+  generateSshKey: (rotate = false) =>
+    req<SSHSettingsResponse>("/api/settings/ssh/generate", {
+      method: "POST",
+      body: JSON.stringify({ rotate }),
+    }),
+  testSshConnection: (payload?: { router_ssh?: string; scan_host_key?: boolean }) =>
+    req<SSHTestResponse>("/api/settings/ssh/test", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  getUnifiSettings: () => req<UniFiSettingsResponse>("/api/settings/unifi"),
+  saveUnifiSettings: (payload: {
+    url: string;
+    api_key?: string;
+    clear_api_key?: boolean;
+    site?: string;
+    verify_ssl?: boolean;
+  }) =>
+    req<UniFiSettingsResponse>("/api/settings/unifi", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteUnifiSettings: () =>
+    req<UniFiSettingsResponse & { ok: boolean; deleted: boolean }>("/api/settings/unifi", {
+      method: "DELETE",
+    }),
+  testUnifiSettings: (payload: {
+    url?: string;
+    api_key?: string;
+    use_saved_key?: boolean;
+    site?: string;
+    verify_ssl?: boolean;
+  }) =>
+    req<UniFiTestResponse>("/api/settings/unifi/test", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+};
+
+export interface SSEHandlers {
+  onStep?: (step: PipelineStep) => void;
+  onLog?: (log: PipelineLog) => void;
+  onResult?: (result: PipelineResult) => void;
+}
+
+export async function streamPublishSSE(
+  endpoint: "/api/publish/preview" | "/api/publish/apply",
+  payload: Record<string, unknown>,
+  handlers: SSEHandlers
+): Promise<PipelineResult | null> {
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok || !res.body) {
+    throw new Error(`SSE 请求失败: HTTP ${res.status}`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let finalResult: PipelineResult | null = null;
+
+  const dispatchBlock = (block: string) => {
+    let ev = "";
+    const dataLines: string[] = [];
+    for (const line of block.split(/\r?\n/)) {
+      if (line.startsWith("event:")) {
+        ev = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (!ev || dataLines.length === 0) return;
+    const parsed = JSON.parse(dataLines.join("\n"));
+    if (ev === "step") handlers.onStep?.(parsed as PipelineStep);
+    else if (ev === "log") handlers.onLog?.(parsed as PipelineLog);
+    else if (ev === "result") {
+      finalResult = parsed as PipelineResult;
+      handlers.onResult?.(finalResult);
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let idx = buffer.indexOf("\n\n");
+    while (idx !== -1) {
+      const block = buffer.slice(0, idx);
+      buffer = buffer.slice(idx + 2);
+      dispatchBlock(block);
+      idx = buffer.indexOf("\n\n");
+    }
+  }
+  if (buffer.trim()) {
+    dispatchBlock(buffer);
+  }
+  return finalResult;
+}

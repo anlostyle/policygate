@@ -1,0 +1,17 @@
+{
+  "name": "PolicyGate · 路由策略控制面板",
+  "short_name": "PolicyGate",
+  "description": "Self-hosted proxy subscription & routing policy management panel",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f6f6f4",
+  "theme_color": "#257de0",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

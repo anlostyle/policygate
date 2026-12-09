@@ -1,0 +1,631 @@
+import { useEffect, useMemo, useState } from "react";
+import { ChevronDown, ChevronRight, FileCode2, History, Play, RotateCcw, Rocket, Undo2 } from "lucide-react";
+import { api, streamPublishSSE } from "../api/client";
+import { Modal } from "../components/Modal";
+import { StatusBadge } from "../components/StatusBadge";
+import { useToast } from "../components/ToastProvider";
+import type {
+  HistoryCommit,
+  PipelineLog,
+  PipelineResult,
+  PipelineStep,
+  StructuredDiff,
+  SystemStatus,
+} from "../types";
+
+interface PublishHistoryProps {
+  status: SystemStatus;
+  onRefreshAll: () => Promise<void>;
+}
+
+const INITIAL_STEPS: PipelineStep[] = [
+  { step: 1, title: "编译策略", status: "pending", detail: "等待预演" },
+  { step: 2, title: "生成三端与设备配置", status: "pending", detail: "等待预演" },
+  { step: 3, title: "三端与设备校验", status: "pending", detail: "sing-box / mihomo / Surge" },
+  { step: 4, title: "计算策略差异", status: "pending", detail: "草稿 vs 线上" },
+  { step: 5, title: "发布与生效", status: "pending", detail: "备份 → Git → 原子切换线上版本" },
+];
+
+function summarizeDiffMessage(diff: StructuredDiff | null): string {
+  if (!diff || !diff.has_changes) return "";
+  if (!diff.has_live) return "初始化发布路由策略";
+  const parts: string[] = [];
+  const rAdd = diff.rules.added || [];
+  const rRem = diff.rules.removed || [];
+  if (rAdd.length === 1 && rRem.length === 0) {
+    parts.push(`新增 1 条规则 (${rAdd[0]})`);
+  } else if (rRem.length === 1 && rAdd.length === 0) {
+    parts.push(`移除 1 条规则 (${rRem[0]})`);
+  } else if (rAdd.length > 0 || rRem.length > 0) {
+    const seg: string[] = [];
+    if (rAdd.length > 0) seg.push(`+${rAdd.length}`);
+    if (rRem.length > 0) seg.push(`-${rRem.length}`);
+    parts.push(`${seg.join(" / ")} 规则`);
+  }
+  if (diff.rules.order_changed && rAdd.length === 0 && rRem.length === 0) {
+    parts.push("调整规则顺序");
+  }
+  const gChg = diff.groups.changed || [];
+  const gAdd = diff.groups.added || [];
+  const gRem = diff.groups.removed || [];
+  if (gAdd.length > 0 || gRem.length > 0 || gChg.length > 0) {
+    if (gChg.length === 1 && gAdd.length === 0 && gRem.length === 0) {
+      parts.push(`调整场景 ${gChg[0].id}`);
+    } else {
+      parts.push("调整场景分组");
+    }
+  }
+  if (diff.final_changed) {
+    parts.push(`修改兜底出口为 ${diff.final_changed.after}`);
+  }
+  if (diff.nodes_changed || ((diff.rendered_changed_targets?.length ?? 0) > 0 && !(diff.yaml_diff || "").trim())) {
+    if (parts.length === 0) return "更新代理节点配置";
+    parts.push("更新代理节点");
+  }
+  return parts.length > 0 ? parts.join("；") : "更新路由策略";
+}
+
+export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
+  const [steps, setSteps] = useState<PipelineStep[]>(INITIAL_STEPS);
+  const [logs, setLogs] = useState<PipelineLog[]>([]);
+  const [running, setRunning] = useState(false);
+  const [previewPassed, setPreviewPassed] = useState(false);
+  const [diff, setDiff] = useState<StructuredDiff | null>(null);
+  const [commits, setCommits] = useState<HistoryCommit[]>([]);
+
+  // Validation & publish defaults: full checks ON, gateway reload ON, advanced collapsed
+  const [checkRemote, setCheckRemote] = useState(true);
+  const [checkRouter, setCheckRouter] = useState(true);
+  const [reloadMomo, setReloadMomo] = useState(true);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [commitMessage, setCommitMessage] = useState("");
+  const { flash } = useToast();
+
+  // Inspect commit modal
+  const [inspectCommit, setInspectCommit] = useState<{ sha: string; yaml: string } | null>(null);
+
+  const loadDiffAndHistory = async () => {
+    try {
+      const [d, h] = await Promise.all([api.getPublishDiff(), api.listHistory()]);
+      setDiff(d.diff);
+      setCommits(h.commits);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    void loadDiffAndHistory();
+  }, [status.dirty, status.live?.commit_sha]);
+
+  const autoSummary = useMemo(() => summarizeDiffMessage(diff), [diff]);
+  const effectiveCheckRouter = status.capabilities.router_ssh_configured ? checkRouter : false;
+  const hasChanges = diff ? diff.has_changes : status.dirty || !status.live;
+  const canPublish = previewPassed && hasChanges && !running;
+
+  const runPreview = async () => {
+    setRunning(true);
+    setPreviewPassed(false);
+    setLogs([]);
+    setSteps(INITIAL_STEPS);
+    try {
+      const res: PipelineResult | null = await streamPublishSSE(
+        "/api/publish/preview",
+        { check_remote: checkRemote, check_router: effectiveCheckRouter },
+        {
+          onStep: (st) =>
+            setSteps((prev) => prev.map((p) => (p.step === st.step ? st : p))),
+          onLog: (lg) => setLogs((prev) => [...prev, lg]),
+          onResult: (r) => {
+            if (r.diff) setDiff(r.diff);
+            setPreviewPassed(r.passed);
+          },
+        }
+      );
+      if (res?.passed && res?.diff && !res.diff.has_changes) {
+        flash("ok", "预演校验全部通过，策略与全部产物均与当前线上版本一致，无需发布。");
+      } else if (res?.passed) {
+        flash("ok", "预演校验全部通过！现在可以点击「2. 发布到线上」。");
+      } else {
+        flash("error", `预演未通过：${res?.errors?.[0] || "请查看下方日志"}`);
+      }
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const runPublish = async () => {
+    setRunning(true);
+    setLogs([]);
+    setSteps(INITIAL_STEPS);
+    try {
+      const res = await streamPublishSSE(
+        "/api/publish/apply",
+        {
+          message: commitMessage.trim(),
+          check_remote: checkRemote,
+          check_router: effectiveCheckRouter,
+          reload_momo: reloadMomo,
+        },
+        {
+          onStep: (st) =>
+            setSteps((prev) => prev.map((p) => (p.step === st.step ? st : p))),
+          onLog: (lg) => setLogs((prev) => [...prev, lg]),
+          onResult: (r) => {
+            if (r.diff) setDiff(r.diff);
+          },
+        }
+      );
+      if (res?.applied) {
+        setPreviewPassed(false);
+        setCommitMessage("");
+        flash(
+          "ok",
+          `已发布版本 ${res.short_sha}，线上订阅已切换至最新版本${res.momo_reloaded ? "，代理网关已重载" : ""}。`
+        );
+        await onRefreshAll();
+        await loadDiffAndHistory();
+      } else if (res?.no_changes) {
+        setPreviewPassed(false);
+        flash("ok", "策略与全部产物均与当前线上版本一致，已跳过发布与代理网关重载。");
+      } else {
+        flash("error", `发布中止：${res?.errors?.[0] || "校验未通过"}`);
+      }
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const handleResetDraft = async () => {
+    if (!window.confirm("放弃当前所有未发布草稿改动，恢复为当前线上版本？")) return;
+    try {
+      await api.resetDraft();
+      setPreviewPassed(false);
+      await onRefreshAll();
+      await loadDiffAndHistory();
+      flash("ok", "草稿已重置为当前线上版本");
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    }
+  };
+
+  const handleInspect = async (sha: string) => {
+    try {
+      const detail = await api.getHistoryDetail(sha);
+      setInspectCommit({ sha: detail.sha, yaml: detail.policy_yaml });
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    }
+  };
+
+  const handleRollback = async (sha: string, autoPublish: boolean) => {
+    const promptText = autoPublish
+      ? `确定将版本 ${sha.slice(0, 7)} 立即校验并回滚发布到线上吗？`
+      : `将版本 ${sha.slice(0, 7)} 恢复到草稿区（不会立即改动线上）？`;
+    if (!window.confirm(promptText)) return;
+    setRunning(true);
+    try {
+      const res = await api.rollbackHistory(sha, autoPublish, reloadMomo);
+      await onRefreshAll();
+      await loadDiffAndHistory();
+      setPreviewPassed(false);
+      flash(
+        "ok",
+        res.published
+          ? `已回滚并发布新提交 ${res.short_sha}`
+          : res.message || `已将 ${sha.slice(0, 7)} 恢复到草稿区`
+      );
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const stepBadgeState = (st: PipelineStep["status"]): "ok" | "warn" | "error" | null => {
+    if (st === "ok") return "ok";
+    if (st === "warn" || st === "skipped") return "warn";
+    if (st === "error") return "error";
+    return null;
+  };
+
+  return (
+    <div className="space-y-5">
+      <div>
+        <h2 className="text-xl font-semibold m-0">预演与发布</h2>
+      </div>
+
+      {/* 5-step Visual Pipeline */}
+      <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
+        {steps.map((st) => {
+          const b = stepBadgeState(st.status);
+          return (
+            <div
+              key={st.step}
+              className="pp-card p-3 space-y-1"
+              style={{
+                borderColor:
+                  st.status === "running"
+                    ? "var(--accent)"
+                    : st.status === "error"
+                    ? "var(--critical)"
+                    : st.status === "ok"
+                    ? "var(--good)"
+                    : "var(--border)",
+              }}
+            >
+              <div className="flex items-center justify-between gap-1">
+                <span className="font-semibold text-xs">
+                  {st.step}. {st.title}
+                </span>
+                {b && <StatusBadge state={b} />}
+                {st.status === "running" && (
+                  <span className="text-[11px] font-medium" style={{ color: "var(--accent)" }}>
+                    运行中...
+                  </span>
+                )}
+              </div>
+              <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                {st.detail}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Clean Action Controls Card */}
+      <div className="pp-card p-4 space-y-3.5">
+        <div className="space-y-1.5">
+          <label className="block text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
+            发布备注（可选，记入 Git 历史）
+          </label>
+          <input
+            className="pp-input w-full text-xs"
+            placeholder={
+              autoSummary
+                ? `留空将自动记录：${autoSummary}`
+                : "留空将自动按本次改动生成提交说明"
+            }
+            value={commitMessage}
+            onChange={(e) => setCommitMessage(e.target.value)}
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <label className="inline-flex items-center gap-2 text-xs cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={reloadMomo}
+              onChange={(e) => setReloadMomo(e.target.checked)}
+            />
+            <span>发布后立即重载代理网关（断网约 1 秒）</span>
+          </label>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {status.has_live && status.dirty && (
+              <button className="pp-btn" onClick={handleResetDraft} disabled={running}>
+                <Undo2 size={14} /> 放弃草稿
+              </button>
+            )}
+            <button className="pp-btn" onClick={runPreview} disabled={running}>
+              <Play size={14} /> {running ? "执行中..." : "1. 运行预演校验"}
+            </button>
+            <button
+              className="pp-btn pp-btn-primary"
+              onClick={runPublish}
+              disabled={!canPublish}
+              title={
+                !hasChanges
+                  ? "与线上一致，无需发布"
+                  : !previewPassed
+                  ? "需先通过预演校验"
+                  : "原子发布到线上"
+              }
+            >
+              <Rocket size={14} /> 2. 发布到线上
+            </button>
+            {!running && !hasChanges && (
+              <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                与线上一致，无需发布
+              </span>
+            )}
+            {!running && hasChanges && !previewPassed && (
+              <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                需先通过预演校验
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Subtle Collapsible Advanced Validation Footer */}
+        <div className="pt-2.5 text-xs space-y-2" style={{ borderTop: "1px solid var(--grid)" }}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              className="inline-flex items-center gap-1 text-xs font-medium cursor-pointer"
+              style={{ color: "var(--text-secondary)" }}
+              onClick={() => setShowAdvanced((v) => !v)}
+            >
+              {showAdvanced ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              <span>高级校验选项</span>
+            </button>
+            {!showAdvanced && (
+              <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                默认全套校验
+              </span>
+            )}
+          </div>
+
+          {showAdvanced && (
+            <div
+              className="rounded-lg px-3 py-2.5 flex flex-wrap items-center gap-5 text-xs"
+              style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+            >
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={checkRemote}
+                  onChange={(e) => setCheckRemote(e.target.checked)}
+                />
+                <span>联网检查远端规则集 URL (HTTP 200)</span>
+              </label>
+              <label
+                className="inline-flex items-center gap-1.5 cursor-pointer"
+                style={{
+                  color: status.capabilities.router_ssh_configured
+                    ? "var(--text-primary)"
+                    : "var(--text-muted)",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={effectiveCheckRouter}
+                  disabled={!status.capabilities.router_ssh_configured}
+                  onChange={(e) => setCheckRouter(e.target.checked)}
+                />
+                <span>路由器真机 SSH 复验 sing-box（含真实证书路径）</span>
+              </label>
+            </div>
+          )}
+        </div>
+
+        {logs.length > 0 && (
+          <div
+            className="rounded-lg p-3 mono text-xs max-h-60 overflow-y-auto space-y-1"
+            style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+          >
+            {logs.map((l, i) => (
+              <div
+                key={i}
+                style={{
+                  color:
+                    l.level === "error"
+                      ? "var(--critical-ink)"
+                      : l.level === "warn"
+                      ? "var(--warning-ink)"
+                      : l.level === "ok"
+                      ? "var(--good-ink)"
+                      : "var(--text-secondary)",
+                }}
+              >
+                <span style={{ color: "var(--text-muted)" }}>[步骤 {l.step}]</span> {l.message}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Structured Diff Viewer */}
+      {diff && (
+        <div className="pp-card p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold m-0">策略差异（草稿 vs 线上）</h3>
+            {!diff.has_changes && (
+              <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+                草稿与当前线上版本一致
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap gap-2 text-xs">
+            {diff.groups.added.map((g) => (
+              <span key={`ga-${g.id}`} className="pp-chip" style={{ color: "var(--good-ink)", background: "var(--good-soft)" }}>
+                + 分组 {g.id}
+              </span>
+            ))}
+            {diff.groups.removed.map((g) => (
+              <span key={`gr-${g.id}`} className="pp-chip" style={{ color: "var(--critical-ink)", background: "var(--critical-soft)" }}>
+                - 分组 {g.id}
+              </span>
+            ))}
+            {diff.groups.changed.map((g) => (
+              <span key={`gc-${g.id}`} className="pp-chip" style={{ color: "var(--warning-ink)", background: "var(--warning-soft)" }}>
+                ~ 分组 {g.id}: {g.before[0]} → {g.after[0]}
+              </span>
+            ))}
+            {diff.rules.added.map((r, i) => (
+              <span key={`ra-${i}`} className="pp-chip mono" style={{ color: "var(--good-ink)", background: "var(--good-soft)" }}>
+                + {r}
+              </span>
+            ))}
+            {diff.rules.removed.map((r, i) => (
+              <span key={`rr-${i}`} className="pp-chip mono" style={{ color: "var(--critical-ink)", background: "var(--critical-soft)" }}>
+                - {r}
+              </span>
+            ))}
+            {diff.rules.order_changed && (
+              <span className="pp-chip" style={{ color: "var(--warning-ink)", background: "var(--warning-soft)" }}>
+                ~ 规则顺序有变化
+              </span>
+            )}
+          </div>
+
+          {diff.sizes && (diff.sizes.singbox || diff.sizes.clash || diff.sizes.surge) && (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+              {(["singbox", "clash", "surge"] as const).map((tgt) => {
+                const s = diff.sizes[tgt];
+                if (!s) return null;
+                return (
+                  <div
+                    key={tgt}
+                    className="rounded-lg px-3 py-2 flex items-center justify-between"
+                    style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                  >
+                    <span className="uppercase font-semibold">{tgt}</span>
+                    <span className="mono">
+                      草稿 {s.draft.toLocaleString()} B
+                      {s.live !== null ? ` / 线上 ${s.live.toLocaleString()} B` : " (首次)"}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {!diff.yaml_diff && (diff.nodes_changed || (diff.rendered_changed_targets?.length ?? 0) > 0) && (
+            <div
+              className="rounded-lg px-3 py-2.5 text-xs space-y-1.5"
+              style={{
+                background: "var(--warning-soft)",
+                color: "var(--warning-ink)",
+                border: "1px solid var(--warning)",
+              }}
+            >
+              <div className="font-medium">
+                代理节点或下发配置有变更（policy.yaml 未变动，需预演发布以更新线上订阅）
+              </div>
+              {diff.rendered_changed_targets && diff.rendered_changed_targets.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {diff.rendered_changed_targets.map((t) => (
+                    <span
+                      key={t}
+                      className="pp-chip mono text-[11px]"
+                      style={{ background: "var(--surface-1)", color: "var(--text-primary)" }}
+                    >
+                      {t}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {diff.yaml_diff ? (
+            <pre
+              className="mono text-xs p-3 rounded-lg overflow-auto max-h-72 m-0 leading-relaxed"
+              style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+            >
+              {diff.yaml_diff.split("\n").map((line, i) => (
+                <div
+                  key={i}
+                  style={{
+                    color:
+                      line.startsWith("+") && !line.startsWith("+++")
+                        ? "var(--good-ink)"
+                        : line.startsWith("-") && !line.startsWith("---")
+                        ? "var(--critical-ink)"
+                        : line.startsWith("@@")
+                        ? "var(--accent)"
+                        : "var(--text-secondary)",
+                  }}
+                >
+                  {line || " "}
+                </div>
+              ))}
+            </pre>
+          ) : (
+            <div className="text-xs" style={{ color: "var(--text-muted)" }}>
+              无 YAML 文本差异。
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Git History & Rollback */}
+      <div className="pp-card overflow-hidden">
+        <div className="px-4 py-3 flex items-center gap-2" style={{ borderBottom: "1px solid var(--border)" }}>
+          <History size={15} style={{ color: "var(--accent)" }} />
+          <h3 className="text-sm font-semibold m-0">Git 历史版本与一键回滚</h3>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr style={{ borderBottom: "1px solid var(--border)", color: "var(--text-secondary)" }}>
+                <th className="py-2.5 px-4 font-semibold w-28">版本</th>
+                <th className="py-2.5 px-4 font-semibold w-44">时间</th>
+                <th className="py-2.5 px-4 font-semibold">提交说明</th>
+                <th className="py-2.5 px-4 font-semibold text-right w-56">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {commits.map((c) => (
+                <tr key={c.sha} style={{ borderBottom: "1px solid var(--grid)" }}>
+                  <td className="py-2.5 px-4 mono">
+                    <span className="font-semibold">{c.short_sha}</span>
+                    {c.is_live && (
+                      <span className="pp-chip pp-chip-scene ml-1.5 text-[10px]">当前线上</span>
+                    )}
+                  </td>
+                  <td className="py-2.5 px-4 mono" style={{ color: "var(--text-secondary)" }}>
+                    {c.timestamp.replace("T", " ").slice(0, 19)}
+                  </td>
+                  <td className="py-2.5 px-4">{c.message}</td>
+                  <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                    <div className="inline-flex gap-1.5">
+                      <button className="pp-btn !py-1 !px-2 text-xs" onClick={() => handleInspect(c.sha)}>
+                        <FileCode2 size={12} /> 查看
+                      </button>
+                      <button
+                        className="pp-btn !py-1 !px-2 text-xs"
+                        disabled={running}
+                        onClick={() => handleRollback(c.sha, false)}
+                      >
+                        恢复草稿
+                      </button>
+                      <button
+                        className="pp-btn !py-1 !px-2 text-xs"
+                        style={{ borderColor: "var(--accent)", color: "var(--accent)" }}
+                        disabled={running || c.is_live}
+                        onClick={() => handleRollback(c.sha, true)}
+                      >
+                        <RotateCcw size={12} /> 回滚发布
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+              {commits.length === 0 && (
+                <tr>
+                  <td colSpan={4} className="py-6 text-center" style={{ color: "var(--text-muted)" }}>
+                    暂无提交历史
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* View Historical YAML Modal */}
+      <Modal
+        open={inspectCommit !== null}
+        title={inspectCommit ? `历史版本 ${inspectCommit.sha.slice(0, 7)} · policy.yaml` : ""}
+        onClose={() => setInspectCommit(null)}
+        maxWidth="max-w-3xl"
+      >
+        {inspectCommit && (
+          <pre
+            className="mono text-xs p-3 rounded-lg overflow-auto max-h-[65vh] m-0"
+            style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+          >
+            {inspectCommit.yaml}
+          </pre>
+        )}
+      </Modal>
+    </div>
+  );
+}
