@@ -62,7 +62,7 @@ def test_parse_and_roundtrip_hysteria2_tuic_anytls_and_ss_plugins():
     assert client_compat(ob_tuic) == {"singbox": True, "clash": True, "surge": False}
     assert parse_uri(serialize_uri(ob_tuic)) == ob_tuic
 
-    # 3. anytls://
+    # 3. anytls:// (supported by Surge iOS 5.17+ / Mac 6.4.3+)
     anytls_uri = (
         "anytls://anyPass99@anytls.example.test:443"
         "?sni=anytls.example.test&insecure=1&alpn=h2&fp=chrome#🇸🇬SG-AnyTLS"
@@ -71,7 +71,7 @@ def test_parse_and_roundtrip_hysteria2_tuic_anytls_and_ss_plugins():
     assert ob_anytls["type"] == "anytls"
     assert ob_anytls["password"] == "anyPass99"
     assert ob_anytls["tls"]["utls"] == {"enabled": True, "fingerprint": "chrome"}
-    assert client_compat(ob_anytls) == {"singbox": True, "clash": True, "surge": False}
+    assert client_compat(ob_anytls) == {"singbox": True, "clash": True, "surge": True}
     assert parse_uri(serialize_uri(ob_anytls)) == ob_anytls
 
     # 4. ss:// with simple-obfs plugin -> normalized to obfs-local & Surge compatible
@@ -88,12 +88,17 @@ def test_parse_and_roundtrip_hysteria2_tuic_anytls_and_ss_plugins():
     assert ob_ss_v2["plugin"] == "v2ray-plugin"
     assert client_compat(ob_ss_v2) == {"singbox": True, "clash": True, "surge": False}
 
-    # 6. ss:// SS2022 cipher -> preserves colon in password & NOT Surge compatible
+    # 6. ss:// SS2022 AES-GCM ciphers -> preserves colon in password & Surge compatible;
+    #    chacha20-poly1305 SS2022 remains Surge-incompatible
     ss2022_uri = "ss://2022-blake3-aes-128-gcm:serverKeyBase64%3AuserKeyBase64@ss2022.example.test:8388#🇯🇵JP-SS2022"
     ob_ss2022 = parse_uri(ss2022_uri)
     assert ob_ss2022["method"] == "2022-blake3-aes-128-gcm"
     assert ob_ss2022["password"] == "serverKeyBase64:userKeyBase64"
-    assert client_compat(ob_ss2022) == {"singbox": True, "clash": True, "surge": False}
+    assert client_compat(ob_ss2022) == {"singbox": True, "clash": True, "surge": True}
+
+    ss2022_chacha_uri = "ss://2022-blake3-chacha20-poly1305:serverKeyBase64@ss2022c.example.test:8388#🇯🇵JP-SS2022-ChaCha"
+    ob_ss2022_chacha = parse_uri(ss2022_chacha_uri)
+    assert client_compat(ob_ss2022_chacha) == {"singbox": True, "clash": True, "surge": False}
 
 
 def test_clash_proxy_to_singbox_all_protocols_and_unsupported():
@@ -178,6 +183,7 @@ def test_clash_proxy_to_singbox_all_protocols_and_unsupported():
             "idle-session-check-interval": 30,
             "idle-session-timeout": 60,
             "min-idle-session": 2,
+            "dialer-proxy": "🇭🇰 香港",
         },
     ]
 
@@ -199,6 +205,7 @@ def test_clash_proxy_to_singbox_all_protocols_and_unsupported():
     assert converted[4]["down_mbps"] == 200
     assert converted[6]["idle_session_check_interval"] == "30s"
     assert converted[6]["min_idle_session"] == 2
+    assert converted[6]["detour"] == "🇭🇰 香港"
 
     with pytest.raises(UnsupportedProxyError):
         clash_proxy_to_singbox({"name": "Old-SSR", "type": "ssr", "server": "x.test", "port": 443})
@@ -239,11 +246,12 @@ def test_three_target_rendering_multi_protocol_and_surge_allowlist(synthetic_pol
                 }).encode()
             ).decode()
         ),
+        parse_uri("anytls://anypw@sg-any.example.test:443?sni=sg.example.test&fp=chrome#🇸🇬SG-AnyTLS"),
+        {**parse_uri("ss://2022-blake3-aes-128-gcm:k1%3Ak2@us-ss22.example.test:8388#🇺🇲US-SS2022"), "detour": "🇭🇰 香港"},
         # NOT Surge-compatible (must be excluded from Surge, never rendered as `= direct`)
         parse_uri("hysteria2://hy2obfs@hk-hy2-obfs.example.test:443?sni=hk.example.test&obfs=salamander&obfs-password=op#🇭🇰HK-Hy2-Obfs"),
         parse_uri("tuic://11111111-2222-3333-4444-555555555555:tpw@jp-tuic.example.test:8443?sni=jp.example.test&congestion_control=bbr#🇯🇵JP-TUIC"),
-        parse_uri("anytls://anypw@sg-any.example.test:443?sni=sg.example.test&fp=chrome#🇸🇬SG-AnyTLS"),
-        parse_uri("ss://2022-blake3-aes-128-gcm:k1%3Ak2@us-ss22.example.test:8388#🇺🇲US-SS2022"),
+        parse_uri("ss://2022-blake3-chacha20-poly1305:k1@us-ss22-chacha.example.test:8388#🇺🇲US-SS2022-ChaCha"),
         parse_uri(
             "vmess://"
             + base64.b64encode(
@@ -280,6 +288,7 @@ def test_three_target_rendering_multi_protocol_and_surge_allowlist(synthetic_pol
     assert clash_by_name["🇯🇵JP-TUIC"]["congestion-controller"] == "bbr"
     assert clash_by_name["🇸🇬SG-AnyTLS"]["type"] == "anytls"
     assert clash_by_name["🇸🇬SG-AnyTLS"]["password"] == "anypw"
+    assert clash_by_name["🇺🇲US-SS2022"]["dialer-proxy"] == "🇭🇰 香港"
     assert clash_by_name["🇯🇵JP-SS-Obfs"]["plugin"] == "obfs"
     assert clash_by_name["🇯🇵JP-SS-Obfs"]["plugin-opts"] == {"mode": "http", "host": "cdn.example.test"}
 
@@ -294,9 +303,11 @@ def test_three_target_rendering_multi_protocol_and_surge_allowlist(synthetic_pol
     assert any("🇭🇰HK-Hy2-Plain = hysteria2," in l and "password=hy2pw" in l and "download-bandwidth=300" in l for l in proxy_section)
     assert any("🇯🇵JP-SS-Obfs = ss," in l and "udp-relay=true" in l and "obfs=http" in l and "obfs-host=cdn.example.test" in l for l in proxy_section)
     assert any("🇺🇲US-VMess-WS = vmess," in l and "vmess-aead=true" in l and "ws=true" in l for l in proxy_section)
+    assert any("🇸🇬SG-AnyTLS = anytls, sg-any.example.test, 443, password=anypw, sni=sg.example.test" in l for l in proxy_section)
+    assert any("🇺🇲US-SS2022 = ss, us-ss22.example.test, 8388, encrypt-method=2022-blake3-aes-128-gcm, password=k1:k2, udp-relay=true, underlying-proxy=🇭🇰 香港" in l for l in proxy_section)
 
     # Verify unsupported nodes are completely absent from Surge
-    for excluded in ("🇭🇰HK-Hy2-Obfs", "🇯🇵JP-TUIC", "🇸🇬SG-AnyTLS", "🇺🇲US-SS2022", "🇯🇵JP-VMess-gRPC", "🇺🇲US-Unknown-Proto"):
+    for excluded in ("🇭🇰HK-Hy2-Obfs", "🇯🇵JP-TUIC", "🇺🇲US-SS2022-ChaCha", "🇯🇵JP-VMess-gRPC", "🇺🇲US-Unknown-Proto"):
         assert excluded not in surge_conf
 
     # Verify compiler.match_nodes_for_region matches Surge allowlist 1:1

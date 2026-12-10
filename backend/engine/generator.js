@@ -885,6 +885,10 @@ function singNodeToClashProxy(node) {
     return null;
   }
 
+  if (node.detour) {
+    proxy["dialer-proxy"] = node.detour;
+  }
+
   return proxy;
 }
 
@@ -1224,6 +1228,11 @@ function generateClash(config, proxies, clientOverlay) {
   };
 }
 
+var SURGE_SUPPORTED_SS2022_METHODS = {
+  "2022-blake3-aes-128-gcm": true,
+  "2022-blake3-aes-256-gcm": true,
+};
+
 function isSurgeCompatible(node) {
   if (!node || !node.type || !node.server || !node.server_port) {
     return false;
@@ -1238,12 +1247,15 @@ function isSurgeCompatible(node) {
   }
   if (t === "shadowsocks") {
     var method = String(node.method || "").toLowerCase();
-    if (method.indexOf("2022-") === 0) return false;
+    if (method.indexOf("2022-") === 0 && !SURGE_SUPPORTED_SS2022_METHODS[method]) return false;
     var plugin = String(node.plugin || "").toLowerCase();
     return plugin === "" || plugin === "obfs-local" || plugin === "simple-obfs" || plugin === "obfs";
   }
   if (t === "hysteria2") {
     return !(node.obfs && node.obfs.type);
+  }
+  if (t === "anytls") {
+    return true;
   }
   return false;
 }
@@ -1275,9 +1287,7 @@ function singNodeToSurgeLine(node) {
         if (parsedObfs.opts.host) parts.push("obfs-host=" + parsedObfs.opts.host);
       }
     }
-    return name + " = " + parts.join(", ");
-  }
-  if (type === "trojan") {
+  } else if (type === "trojan") {
     parts.push("trojan", node.server, String(node.server_port));
     parts.push("password=" + (node.password || ""));
     parts.push("skip-cert-verify=" + (node.tls && node.tls.insecure ? "true" : "false"));
@@ -1285,9 +1295,7 @@ function singNodeToSurgeLine(node) {
       parts.push("sni=" + node.tls.server_name);
     }
     appendSurgeWsParams(parts, node.transport);
-    return name + " = " + parts.join(", ");
-  }
-  if (type === "vmess") {
+  } else if (type === "vmess") {
     parts.push("vmess", node.server, String(node.server_port));
     parts.push("username=" + (node.uuid || ""));
     parts.push("vmess-aead=true");
@@ -1297,9 +1305,7 @@ function singNodeToSurgeLine(node) {
       if (node.tls.insecure) parts.push("skip-cert-verify=true");
     }
     appendSurgeWsParams(parts, node.transport);
-    return name + " = " + parts.join(", ");
-  }
-  if (type === "hysteria2") {
+  } else if (type === "hysteria2") {
     parts.push("hysteria2", node.server, String(node.server_port));
     parts.push("password=" + (node.password || ""));
     if (node.tls && node.tls.server_name) parts.push("sni=" + node.tls.server_name);
@@ -1307,9 +1313,18 @@ function singNodeToSurgeLine(node) {
     if (typeof node.down_mbps === "number" && node.down_mbps > 0) {
       parts.push("download-bandwidth=" + node.down_mbps);
     }
-    return name + " = " + parts.join(", ");
+  } else if (type === "anytls") {
+    parts.push("anytls", node.server, String(node.server_port));
+    parts.push("password=" + (node.password || ""));
+    if (node.tls && node.tls.server_name) parts.push("sni=" + node.tls.server_name);
+    if (node.tls && node.tls.insecure) parts.push("skip-cert-verify=true");
+  } else {
+    return null;
   }
-  return null;
+  if (node.detour) {
+    parts.push("underlying-proxy=" + node.detour);
+  }
+  return name + " = " + parts.join(", ");
 }
 
 // Surge refuses the whole profile if a rule points at an undefined policy (e.g. a region group that

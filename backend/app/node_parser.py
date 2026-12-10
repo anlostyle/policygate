@@ -32,8 +32,12 @@ SUPPORTED_SINGBOX_TYPES = frozenset({
 })
 
 SUPPORTED_CLASH_TYPES = SUPPORTED_SINGBOX_TYPES
-SURGE_ALLOWED_TYPES = frozenset({"trojan", "vmess", "shadowsocks", "hysteria2"})
+SURGE_ALLOWED_TYPES = frozenset({"trojan", "vmess", "shadowsocks", "hysteria2", "anytls"})
 SURGE_SUPPORTED_SS_PLUGINS = frozenset({"", "obfs-local", "simple-obfs", "obfs"})
+SURGE_SUPPORTED_SS2022_METHODS = frozenset({
+    "2022-blake3-aes-128-gcm",
+    "2022-blake3-aes-256-gcm",
+})
 
 
 class UnsupportedProxyError(ValueError):
@@ -665,6 +669,12 @@ def clash_proxy_to_singbox(proxy: dict[str, Any]) -> dict[str, Any]:
     if not server or not (1 <= port <= 65535):
         raise ValueError(f"Invalid server/port for proxy {name or ptype}")
     tag = name or f"{ptype}-{server}:{port}"
+    dialer_proxy = str(proxy.get("dialer-proxy") or proxy.get("dialer_proxy") or "").strip()
+
+    def _finalize(outbound: dict[str, Any]) -> dict[str, Any]:
+        if dialer_proxy:
+            outbound["detour"] = dialer_proxy
+        return outbound
 
     if ptype in {"ss", "shadowsocks"}:
         method = str(proxy.get("cipher") or proxy.get("method") or "").strip()
@@ -686,7 +696,7 @@ def clash_proxy_to_singbox(proxy: dict[str, Any]) -> dict[str, Any]:
                 out["plugin"] = pname
                 if popts:
                     out["plugin_opts"] = popts
-        return out
+        return _finalize(out)
 
     if ptype == "vmess":
         uid = str(proxy.get("uuid") or "").strip()
@@ -718,7 +728,7 @@ def clash_proxy_to_singbox(proxy: dict[str, Any]) -> dict[str, Any]:
         tr = _parse_clash_transport(proxy)
         if tr:
             out["transport"] = tr
-        return out
+        return _finalize(out)
 
     if ptype == "vless":
         uid = str(proxy.get("uuid") or "").strip()
@@ -764,7 +774,7 @@ def clash_proxy_to_singbox(proxy: dict[str, Any]) -> dict[str, Any]:
         tr = _parse_clash_transport(proxy)
         if tr:
             out["transport"] = tr
-        return out
+        return _finalize(out)
 
     if ptype == "trojan":
         password = str(proxy.get("password") or "")
@@ -793,7 +803,7 @@ def clash_proxy_to_singbox(proxy: dict[str, Any]) -> dict[str, Any]:
         tr = _parse_clash_transport(proxy)
         if tr:
             out["transport"] = tr
-        return out
+        return _finalize(out)
 
     if ptype in {"hysteria2", "hy2"}:
         password = str(proxy.get("password") or proxy.get("auth") or "")
@@ -832,7 +842,7 @@ def clash_proxy_to_singbox(proxy: dict[str, Any]) -> dict[str, Any]:
             out["up_mbps"] = up_mbps
         if down_mbps:
             out["down_mbps"] = down_mbps
-        return out
+        return _finalize(out)
 
     if ptype == "tuic":
         uid = str(proxy.get("uuid") or "").strip()
@@ -866,7 +876,7 @@ def clash_proxy_to_singbox(proxy: dict[str, Any]) -> dict[str, Any]:
         udp_mode = str(proxy.get("udp-relay-mode") or proxy.get("udp_relay_mode") or "").strip().lower()
         if udp_mode in {"native", "quic"}:
             out["udp_relay_mode"] = udp_mode
-        return out
+        return _finalize(out)
 
     if ptype == "anytls":
         password = str(proxy.get("password") or "")
@@ -901,7 +911,7 @@ def clash_proxy_to_singbox(proxy: dict[str, Any]) -> dict[str, Any]:
             out["idle_session_timeout"] = idle_to
         if min_idle is not None and str(min_idle).isdigit():
             out["min_idle_session"] = int(min_idle)
-        return out
+        return _finalize(out)
 
     raise UnsupportedProxyError(f"Unsupported Clash proxy type: {ptype or 'unknown'}")
 
@@ -1194,7 +1204,7 @@ def build_outbound_from_structured(req: dict[str, Any], existing_outbound: dict[
 
 
 def is_surge_compatible(outbound: dict[str, Any]) -> bool:
-    """Explicit Surge 5 capability allowlist (kept 1:1 with generator.js)."""
+    """Explicit Surge capability allowlist (kept 1:1 with generator.js)."""
     t = str(outbound.get("type") or "").strip().lower()
     if t not in SURGE_ALLOWED_TYPES:
         return False
@@ -1205,7 +1215,7 @@ def is_surge_compatible(outbound: dict[str, Any]) -> bool:
         return tr_type in {"", "ws"}
     if t == "shadowsocks":
         method = str(outbound.get("method") or "").strip().lower()
-        if method.startswith("2022-"):
+        if method.startswith("2022-") and method not in SURGE_SUPPORTED_SS2022_METHODS:
             return False
         plugin = str(outbound.get("plugin") or "").strip().lower()
         return plugin in SURGE_SUPPORTED_SS_PLUGINS
@@ -1213,6 +1223,8 @@ def is_surge_compatible(outbound: dict[str, Any]) -> bool:
         obfs = outbound.get("obfs") or {}
         if isinstance(obfs, dict) and obfs.get("type"):
             return False
+        return True
+    if t == "anytls":
         return True
     return False
 
