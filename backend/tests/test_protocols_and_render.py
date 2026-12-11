@@ -713,3 +713,218 @@ FINAL,🚀 默认代理
     st, msg, _ = _validate_surge(direct_conf)
     assert st == "error"
     assert "内置策略" in msg
+
+
+def test_is_surge_compatible_port_validation_matches_js(synthetic_policy):
+    """Python is_surge_compatible and JS isSurgeCompatible must agree on float/bool/string ports."""
+    compiled = compile_policy(synthetic_policy)
+    renderer = Renderer(BACKEND_ROOT / "engine")
+
+    cases = [
+        ("🇯🇵JP-Port-Int", 443, True),
+        ("🇯🇵JP-Port-IntFloat", 443.0, True),
+        ("🇯🇵JP-Port-StrInt", " 443 ", True),
+        ("🇯🇵JP-Port-NonIntFloat", 443.5, False),
+        ("🇯🇵JP-Port-StrFloat", "443.5", False),
+        ("🇯🇵JP-Port-StrFloatZero", "443.0", False),
+        ("🇯🇵JP-Port-BoolTrue", True, False),
+        ("🇯🇵JP-Port-BoolFalse", False, False),
+        ("🇯🇵JP-Port-Zero", 0, False),
+        ("🇯🇵JP-Port-TooHigh", 65536, False),
+        ("🇯🇵JP-Port-EmptyStr", "", False),
+    ]
+
+    proxies = []
+    for tag, port, expected in cases:
+        ob = {
+            "tag": tag,
+            "type": "trojan",
+            "server": "jp.example.test",
+            "server_port": port,
+            "password": "pw",
+            "tls": {"enabled": True, "server_name": "jp.example.test"},
+        }
+        assert is_surge_compatible(ob) is expected, f"{tag} ({port!r}) expected {expected}"
+        proxies.append(ob)
+
+    # Non-finite floats are also rejected by Python before JSON serialization
+    for bad_float in (float("nan"), float("inf"), float("-inf")):
+        assert is_surge_compatible({
+            "tag": "🇯🇵JP-NonFinite",
+            "type": "trojan",
+            "server": "jp.example.test",
+            "server_port": bad_float,
+            "password": "pw",
+        }) is False
+
+    # Region matching in Python and Surge rendering in JS must agree 1:1
+    jp_region = {"name": "🇯🇵 日本", "filter": "日|JP"}
+    expected_tags = [tag for tag, _, expected in cases if expected]
+    matched_tags = [m["tag"] for m in match_nodes_for_region(jp_region, proxies, client="surge")]
+    assert matched_tags == expected_tags
+
+    surge_conf = renderer.render("surge", compiled.rules_json, proxies)
+    proxy_section = surge_conf.split("[Proxy]\n", 1)[1].split("\n\n", 1)[0]
+    for tag, _, expected in cases:
+        if expected:
+            assert f"{tag} = trojan, jp.example.test, 443," in proxy_section
+        else:
+            assert tag not in surge_conf
+    sg_status, sg_detail, _ = _validate_surge(surge_conf)
+    assert sg_status == "ok", sg_detail
+
+
+def test_service_groups_prune_detour_dropped_nodes_and_empty_groups_across_all_targets(synthetic_policy):
+    """Service groups referencing detour-dropped nodes or empty groups must be pruned on sing-box, Clash, and Surge."""
+    compiled = compile_policy(synthetic_policy)
+    renderer = Renderer(BACKEND_ROOT / "engine")
+
+    rules_json = json.loads(json.dumps(compiled.rules_json))
+    # Append custom service groups referencing:
+    # 1. Mixed valid + detour-invalid node
+    # 2. Exclusively detour-invalid/cyclic nodes (must be dropped)
+    # 3. Cascading service group pointing only to the dropped group (must also be dropped)
+    # 4. Mixed cascading service group pointing to dropped group + valid node
+    rules_json["groups"].extend([
+        {
+            "id": "🧩 混合服务组",
+            "type": "selector",
+            "children": ["🇺🇸US-BadDetour", "🇺🇸US-CycleA", "🇯🇵JP-OK"],
+        },
+        {
+            "id": "💀 全失效服务组",
+            "type": "selector",
+            "children": ["🇺🇸US-BadDetour", "🇺🇸US-CycleA"],
+        },
+        {
+            "id": "💀 级联空服务组",
+            "type": "selector",
+            "children": ["💀 全失效服务组"],
+        },
+        {
+            "id": "🧩 级联混合组",
+            "type": "selector",
+            "children": ["💀 级联空服务组", "🧩 混合服务组"],
+        },
+    ])
+    # Route rules targeting the dropped group and the surviving mixed group
+    rules_json["rules"].insert(0, {
+        "type": "inline",
+        "tag": "rule-to-dropped-group",
+        "domain_suffix": ["dropped-svc.example.test"],
+        "outbound": "💀 级联空服务组",
+    })
+    rules_json["rules"].insert(1, {
+        "type": "inline",
+        "tag": "rule-to-mixed-group",
+        "domain_suffix": ["mixed-svc.example.test"],
+        "outbound": "🧩 混合服务组",
+    })
+
+    proxies = [
+        parse_uri("trojan://ok@jp-ok.example.test:443#🇯🇵JP-OK"),
+        # Invalid detour target -> dropped
+        {**parse_uri("trojan://bad@us-bad.example.test:443#🇺🇸US-BadDetour"), "detour": "MissingUpstream"},
+        # Mutual cycle -> both dropped
+        {**parse_uri("trojan://ca@us-ca.example.test:443#🇺🇸US-CycleA"), "detour": "🇺🇸US-CycleB"},
+        {**parse_uri("trojan://cb@us-cb.example.test:443#🇺🇸US-CycleB"), "detour": "🇺🇸US-CycleA"},
+        # Depends on a service group whose members are all invalid -> must also converge & drop
+        {**parse_uri("trojan://dep@sg-dep.example.test:443#🇸🇬SG-Via-DeadGroup"), "detour": "💀 级联空服务组"},
+    ]
+    dropped_nodes = {"🇺🇸US-BadDetour", "🇺🇸US-CycleA", "🇺🇸US-CycleB", "🇸🇬SG-Via-DeadGroup"}
+    dropped_groups = {"💀 全失效服务组", "💀 级联空服务组"}
+
+    # --- 1. sing-box ---
+    sb_doc = json.loads(renderer.render("singbox", rules_json, proxies))
+    sb_by_tag = {o["tag"]: o for o in sb_doc["outbounds"] if isinstance(o, dict) and o.get("tag")}
+    assert "🇯🇵JP-OK" in sb_by_tag
+    assert not (dropped_nodes & sb_by_tag.keys())
+    assert not (dropped_groups & sb_by_tag.keys())
+    assert sb_by_tag["🧩 混合服务组"]["outbounds"] == ["🇯🇵JP-OK"]
+    assert sb_by_tag["🧩 级联混合组"]["outbounds"] == ["🧩 混合服务组"]
+    # Every outbound reference inside selector/urltest groups must exist in outbounds
+    for ob in sb_doc["outbounds"]:
+        for child in ob.get("outbounds") or []:
+            assert child in sb_by_tag, f"sing-box outbound {ob['tag']} references missing {child}"
+    # Every route rule outbound and route.final must exist in outbounds
+    for r in sb_doc["route"]["rules"]:
+        if "outbound" in r:
+            assert r["outbound"] in sb_by_tag, f"sing-box rule references missing {r['outbound']}"
+    assert sb_doc["route"]["final"] in sb_by_tag
+    assert any(r.get("rule_set") == "rule-to-mixed-group" and r.get("outbound") == "🧩 混合服务组" for r in sb_doc["route"]["rules"])
+    assert not any(r.get("outbound") in dropped_groups for r in sb_doc["route"]["rules"])
+
+    # --- 2. Clash ---
+    clash_doc = yaml.safe_load(renderer.render("clash", rules_json, proxies))
+    clash_proxy_names = {p["name"] for p in clash_doc["proxies"]}
+    clash_group_by_name = {g["name"]: g for g in clash_doc["proxy-groups"]}
+    clash_valid = clash_proxy_names | set(clash_group_by_name.keys()) | {"DIRECT", "REJECT", "REJECT-DROP", "PASS"}
+    assert "🇯🇵JP-OK" in clash_proxy_names
+    assert not (dropped_nodes & clash_proxy_names)
+    assert not (dropped_groups & clash_group_by_name.keys())
+    assert clash_group_by_name["🧩 混合服务组"]["proxies"] == ["🇯🇵JP-OK"]
+    assert clash_group_by_name["🧩 级联混合组"]["proxies"] == ["🧩 混合服务组"]
+    for g in clash_doc["proxy-groups"]:
+        for member in g.get("proxies") or []:
+            assert member in clash_valid, f"Clash group {g['name']} references missing {member}"
+    for rule_line in clash_doc["rules"]:
+        parts = rule_line.split(",")
+        target = parts[1] if parts[0] == "MATCH" else parts[2]
+        assert target in clash_valid, f"Clash rule '{rule_line}' references missing target '{target}'"
+    assert "DOMAIN-SUFFIX,mixed-svc.example.test,🧩 混合服务组" in clash_doc["rules"]
+    assert not any("dropped-svc.example.test" in r for r in clash_doc["rules"])
+
+    # --- 3. Surge ---
+    surge_conf = renderer.render("surge", rules_json, proxies)
+    for tag in dropped_nodes:
+        assert tag not in surge_conf
+    proxy_group_section = surge_conf.split("[Proxy Group]\n", 1)[1].split("\n\n", 1)[0]
+    assert "🧩 混合服务组 = select, 🇯🇵JP-OK" in proxy_group_section
+    assert "🧩 级联混合组 = select, 🧩 混合服务组" in proxy_group_section
+    for dead_grp in dropped_groups:
+        assert dead_grp not in proxy_group_section
+    assert "DOMAIN-SUFFIX,mixed-svc.example.test,🧩 混合服务组" in surge_conf
+    sg_status, sg_detail, _ = _validate_surge(surge_conf)
+    assert sg_status == "ok", sg_detail
+
+    # --- 4. All-dropped default/final service groups fallback safely ---
+    minimal_rules = {
+        "settings": {},
+        "dns": {
+            "servers": {
+                "local": {"type": "udp", "server": "223.5.5.5"},
+                "foreign": {"type": "https", "server": "8.8.8.8", "detour": "🚀 默认代理"},
+            },
+            "rules": [],
+            "final": "local",
+        },
+        "regions": [],
+        "groups": [
+            {"id": "🚀 默认代理", "type": "selector", "children": ["🇺🇸US-BadDetour"]},
+            {"id": "🐠 漏网之鱼", "type": "selector", "children": ["🚀 默认代理"]},
+        ],
+        "rules": [],
+        "final": "🐠 漏网之鱼",
+    }
+    sb_min = json.loads(renderer.render("singbox", minimal_rules, proxies))
+    sb_min_tags = {o["tag"] for o in sb_min["outbounds"]}
+    assert "🚀 默认代理" not in sb_min_tags
+    assert "🐠 漏网之鱼" not in sb_min_tags
+    assert sb_min["route"]["final"] == "🎯 全球直连"
+    delay_ob = next(o for o in sb_min["outbounds"] if o["tag"] == "🍃 延迟辅助")
+    assert delay_ob["outbounds"] == ["🎯 全球直连"]
+    foreign_dns = next(s for s in sb_min["dns"]["servers"] if s["tag"] == "foreign")
+    assert "detour" not in foreign_dns
+
+    clash_min = yaml.safe_load(renderer.render("clash", minimal_rules, proxies))
+    clash_min_groups = {g["name"]: g for g in clash_min["proxy-groups"]}
+    assert "🚀 默认代理" not in clash_min_groups
+    assert "🐠 漏网之鱼" not in clash_min_groups
+    assert clash_min_groups["🍃 延迟辅助"]["proxies"] == ["DIRECT"]
+    assert clash_min["rules"][-1] == "MATCH,DIRECT"
+
+    surge_min = renderer.render("surge", minimal_rules, proxies)
+    assert "🍃 延迟辅助 = url-test, DIRECT," in surge_min
+    assert "FINAL,DIRECT" in surge_min
+    sg_min_status, sg_min_detail, _ = _validate_surge(surge_min)
+    assert sg_min_status == "ok", sg_min_detail

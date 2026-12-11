@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import re
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -1257,11 +1258,20 @@ def is_surge_compatible(outbound: dict[str, Any]) -> bool:
     t = str(outbound.get("type") or "").strip().lower()
     server = str(outbound.get("server") or "").strip()
     raw_port = outbound.get("server_port")
-    if isinstance(raw_port, bool) or raw_port in (None, ""):
+    if isinstance(raw_port, bool) or raw_port is None:
         return False
-    try:
+    if isinstance(raw_port, int):
+        port = raw_port
+    elif isinstance(raw_port, float):
+        if not math.isfinite(raw_port) or not raw_port.is_integer():
+            return False
         port = int(raw_port)
-    except (TypeError, ValueError):
+    elif isinstance(raw_port, str):
+        raw_port_s = raw_port.strip()
+        if not re.fullmatch(r"[0-9]+", raw_port_s):
+            return False
+        port = int(raw_port_s)
+    else:
         return False
     if not t or not server or not (1 <= port <= 65535):
         return False
