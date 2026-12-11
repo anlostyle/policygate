@@ -38,6 +38,36 @@ SURGE_SUPPORTED_SS2022_METHODS = frozenset({
     "2022-blake3-aes-128-gcm",
     "2022-blake3-aes-256-gcm",
 })
+DETOUR_BUILTIN_OMIT = frozenset({
+    "direct",
+    "🎯 全球直连",
+    "reject",
+    "reject-drop",
+    "reject-tinygif",
+    "reject-no-drop",
+    "block",
+})
+
+
+def normalize_detour(raw: Any) -> str:
+    """Normalize and sanitize a proxy detour / dialer-proxy target name.
+
+    Returns an empty string when raw is non-string, blank, contains INI/control
+    characters (comma, equals, CR/LF, ord < 32), or targets a built-in
+    direct/reject policy (sing-box 1.12+ forbids detouring to an empty direct
+    outbound).
+    """
+    if not isinstance(raw, str):
+        return ""
+    val = raw.strip()
+    if not val:
+        return ""
+    for ch in val:
+        if ch in {",", "\r", "\n", "="} or ord(ch) < 32:
+            return ""
+    if val.lower() in DETOUR_BUILTIN_OMIT:
+        return ""
+    return val
 
 
 class UnsupportedProxyError(ValueError):
@@ -669,7 +699,10 @@ def clash_proxy_to_singbox(proxy: dict[str, Any]) -> dict[str, Any]:
     if not server or not (1 <= port <= 65535):
         raise ValueError(f"Invalid server/port for proxy {name or ptype}")
     tag = name or f"{ptype}-{server}:{port}"
-    dialer_proxy = str(proxy.get("dialer-proxy") or proxy.get("dialer_proxy") or "").strip()
+    raw_detour = proxy.get("dialer-proxy")
+    if raw_detour in (None, ""):
+        raw_detour = proxy.get("dialer_proxy")
+    dialer_proxy = normalize_detour(raw_detour)
 
     def _finalize(outbound: dict[str, Any]) -> dict[str, Any]:
         if dialer_proxy:
@@ -1144,6 +1177,13 @@ def build_outbound_from_structured(req: dict[str, Any], existing_outbound: dict[
                 out["up_mbps"] = existing["up_mbps"]
             if existing.get("down_mbps"):
                 out["down_mbps"] = existing["down_mbps"]
+        elif t == "anytls":
+            if existing.get("idle_session_check_interval"):
+                out["idle_session_check_interval"] = existing["idle_session_check_interval"]
+            if existing.get("idle_session_timeout"):
+                out["idle_session_timeout"] = existing["idle_session_timeout"]
+            if existing.get("min_idle_session") is not None:
+                out["min_idle_session"] = existing["min_idle_session"]
     elif t == "tuic":
         uid = req.get("uuid") if req.get("uuid") not in (None, "") else existing.get("uuid", "")
         if not uid:
@@ -1200,15 +1240,35 @@ def build_outbound_from_structured(req: dict[str, Any], existing_outbound: dict[
                 tr["service_name"] = req["grpc_service_name"].strip()
             out["transport"] = tr
 
+    if "detour" in req and req.get("detour") is not None:
+        detour = normalize_detour(req.get("detour"))
+    else:
+        detour = normalize_detour(existing.get("detour"))
+    if detour:
+        out["detour"] = detour
+
     return out
 
 
 def is_surge_compatible(outbound: dict[str, Any]) -> bool:
     """Explicit Surge capability allowlist (kept 1:1 with generator.js)."""
+    if not isinstance(outbound, dict):
+        return False
     t = str(outbound.get("type") or "").strip().lower()
+    server = str(outbound.get("server") or "").strip()
+    raw_port = outbound.get("server_port")
+    if isinstance(raw_port, bool) or raw_port in (None, ""):
+        return False
+    try:
+        port = int(raw_port)
+    except (TypeError, ValueError):
+        return False
+    if not t or not server or not (1 <= port <= 65535):
+        return False
     if t not in SURGE_ALLOWED_TYPES:
         return False
-    tr_type = str((outbound.get("transport") or {}).get("type") or "").strip().lower()
+    tr = outbound.get("transport")
+    tr_type = str((tr if isinstance(tr, dict) else {}).get("type") or "").strip().lower()
     if t == "trojan":
         return tr_type in {"", "ws"}
     if t == "vmess":
@@ -1221,7 +1281,7 @@ def is_surge_compatible(outbound: dict[str, Any]) -> bool:
         return plugin in SURGE_SUPPORTED_SS_PLUGINS
     if t == "hysteria2":
         obfs = outbound.get("obfs") or {}
-        if isinstance(obfs, dict) and obfs.get("type"):
+        if isinstance(obfs, dict) and str(obfs.get("type") or "").strip():
             return False
         return True
     if t == "anytls":
