@@ -928,3 +928,75 @@ def test_service_groups_prune_detour_dropped_nodes_and_empty_groups_across_all_t
     assert "FINAL,DIRECT" in surge_min
     sg_min_status, sg_min_detail, _ = _validate_surge(surge_min)
     assert sg_min_status == "ok", sg_min_detail
+
+
+def test_is_surge_compatible_rejects_oversized_port_string_without_raising():
+    """Oversized quoted digit port strings must return False without hitting Python's int-str digit limit."""
+    base = {
+        "tag": "🇯🇵JP-OversizedPort",
+        "type": "trojan",
+        "server": "jp.example.test",
+        "password": "pw",
+        "tls": {"enabled": True, "server_name": "jp.example.test"},
+    }
+    assert is_surge_compatible({**base, "server_port": "9" * 5000}) is False
+    assert is_surge_compatible({**base, "server_port": "0" * 5000}) is False
+    assert is_surge_compatible({**base, "server_port": "100000"}) is False
+    assert is_surge_compatible({**base, "server_port": "65536"}) is False
+    assert is_surge_compatible({**base, "server_port": "0" * 5000 + "443"}) is True
+    assert client_compat({**base, "server_port": "9" * 5000})["surge"] is False
+
+
+def test_surge_extra_groups_render_pruned_members_preserve_options_and_keep_subnet(synthetic_policy):
+    """Non-subnet Surge extra_groups must emit pruned children while preserving options; subnet stays raw."""
+    compiled = compile_policy(synthetic_policy)
+    renderer = Renderer(BACKEND_ROOT / "engine")
+
+    proxies = [
+        parse_uri("trojan://ok@jp-ok.example.test:443#🇯🇵JP-OK"),
+        {**parse_uri("trojan://bad@us-bad.example.test:443#🇺🇸US-BadDetour"), "detour": "MissingUpstream"},
+    ]
+
+    subnet_line = "🏠Home-Clients = subnet, default = 🚀 默认代理, SSID:HomeWiFi = DIRECT, ROUTER:192.168.1.1 = DIRECT"
+    overlay = {
+        "surge": {
+            "extra_groups": [
+                # Non-subnet group with self-ref, dropped node, dead cyclic group, valid node, and key=value options
+                (
+                    "🧩 ExtraMix = url-test, 🧩 ExtraMix, 🇺🇸US-BadDetour, 🔄 ExtraCycleA, 🇯🇵JP-OK, "
+                    "url = http://www.gstatic.com/generate_204, interval = 600, hidden=1, no-alert=1"
+                ),
+                # Pure 2-group cycle -> both must be pruned away
+                "🔄 ExtraCycleA = select, 🔄 ExtraCycleB, hidden=1",
+                "🔄 ExtraCycleB = select, 🔄 ExtraCycleA, hidden=1",
+                # Non-subnet group with only invalid members and no dynamic selector -> dropped completely
+                "💀 DeadExtra = fallback, 🇺🇸US-BadDetour, 💀 DeadExtra, url=http://www.gstatic.com/generate_204, interval=60",
+                # Non-subnet group with dynamic selector and quoted comma option -> invalid members pruned, options kept
+                '🌐 DynamicRegex = url-test, 🇺🇸US-BadDetour, 🌐 DynamicRegex, policy-regex-filter="HK,JP", include-all-proxies=1, interval=300',
+                # Subnet group -> preserved verbatim
+                subnet_line,
+            ],
+        },
+    }
+
+    surge_conf = renderer.render("surge", compiled.rules_json, proxies, overlay=overlay)
+    proxy_group_section = surge_conf.split("[Proxy Group]\n", 1)[1].split("\n\n", 1)[0]
+    group_lines = proxy_group_section.splitlines()
+
+    assert (
+        "🧩 ExtraMix = url-test, 🇯🇵JP-OK, url = http://www.gstatic.com/generate_204, interval = 600, hidden=1, no-alert=1"
+        in group_lines
+    )
+    assert (
+        '🌐 DynamicRegex = url-test, policy-regex-filter="HK,JP", include-all-proxies=1, interval=300'
+        in group_lines
+    )
+    assert subnet_line in group_lines
+
+    assert "🔄 ExtraCycleA" not in proxy_group_section
+    assert "🔄 ExtraCycleB" not in proxy_group_section
+    assert "💀 DeadExtra" not in proxy_group_section
+    assert "🇺🇸US-BadDetour" not in surge_conf
+
+    sg_status, sg_detail, _ = _validate_surge(surge_conf)
+    assert sg_status == "ok", sg_detail

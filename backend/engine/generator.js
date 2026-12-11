@@ -405,6 +405,117 @@ function parseSurgeProxyLineMeta(line) {
   };
 }
 
+function canOpenSurgeQuote(current) {
+  var trimmed = current.trim();
+  if (!trimmed) return true;
+  var eqIdx = trimmed.indexOf("=");
+  return eqIdx > 0 && trimmed.slice(eqIdx + 1).trim() === "";
+}
+
+function splitSurgeCommaTokens(str) {
+  var tokens = [];
+  var current = "";
+  var quote = null;
+  var escaped = false;
+  for (var i = 0; i < str.length; i++) {
+    var ch = str.charAt(i);
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && quote) {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      current += ch;
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if ((ch === '"' || ch === "'") && canOpenSurgeQuote(current)) {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === ",") {
+      var trimmed = current.trim();
+      if (trimmed) {
+        tokens.push(trimmed);
+      }
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  var last = current.trim();
+  if (last) {
+    tokens.push(last);
+  }
+  return tokens;
+}
+
+function findUnquotedChar(str, target) {
+  var quote = null;
+  var escaped = false;
+  for (var i = 0; i < str.length; i++) {
+    var ch = str.charAt(i);
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && quote) {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === target) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function hasSurgeDynamicSelectorOption(options) {
+  for (var i = 0; i < options.length; i++) {
+    var opt = options[i];
+    var eqIdx = findUnquotedChar(opt, "=");
+    if (eqIdx <= 0) continue;
+    var key = opt.slice(0, eqIdx).trim().toLowerCase();
+    var val = opt.slice(eqIdx + 1).trim();
+    if (
+      val.length >= 2 &&
+      ((val.charAt(0) === '"' && val.charAt(val.length - 1) === '"') ||
+        (val.charAt(0) === "'" && val.charAt(val.length - 1) === "'"))
+    ) {
+      val = val.slice(1, -1).trim();
+    }
+    if (
+      key === "policy-path" ||
+      key === "policy-regex-filter" ||
+      key === "include-other-group"
+    ) {
+      if (val) return true;
+    } else if (key === "include-all-proxies") {
+      var lv = val.toLowerCase();
+      if (lv === "1" || lv === "true") return true;
+    }
+  }
+  return false;
+}
+
 function parseSurgeGroupLineMeta(line) {
   if (typeof line !== "string") return null;
   var trimmed = line.trim();
@@ -415,50 +526,55 @@ function parseSurgeGroupLineMeta(line) {
   if (eqIdx <= 0) return null;
   var name = trimmed.slice(0, eqIdx).trim();
   if (!name) return null;
-  var parts = trimmed
-    .slice(eqIdx + 1)
-    .split(",")
-    .map(function (x) {
-      return x.trim();
-    })
-    .filter(function (x) {
-      return !!x;
-    });
+  var parts = splitSurgeCommaTokens(trimmed.slice(eqIdx + 1));
   if (parts.length === 0) return null;
-  var gType = parts[0].toLowerCase();
-  var members = parts.slice(1).filter(function (x) {
-    return x.indexOf("=") === -1;
+  var groupType = parts[0];
+  var gType = groupType.toLowerCase();
+  var isSubnet = gType === "subnet";
+  var members = [];
+  var options = [];
+  parts.slice(1).forEach(function (token) {
+    var optEq = findUnquotedChar(token, "=");
+    if (optEq > 0 && token.slice(0, optEq).trim()) {
+      options.push(token);
+    } else {
+      members.push(token);
+    }
   });
   return {
     id: name,
-    isSubnet: gType === "subnet",
+    groupType: groupType,
+    isSubnet: isSubnet,
+    hasDynamicSelector: !isSubnet && hasSurgeDynamicSelectorOption(options),
     children: members,
+    options: options,
   };
 }
 
 function prunePolicyGroups(candidateGroups, baseKnown) {
+  function cloneGroupEntry(g, children) {
+    return {
+      id: g.id,
+      kind: g.kind,
+      isSubnet: !!g.isSubnet,
+      hasDynamicSelector: !!g.hasDynamicSelector,
+      groupType: g.groupType,
+      options: Array.isArray(g.options) ? g.options.slice() : undefined,
+      children: children,
+      raw: g.raw,
+    };
+  }
+
   var current = [];
   (Array.isArray(candidateGroups) ? candidateGroups : []).forEach(function (g) {
     if (!g || !g.id) return;
     if (g.isSubnet) {
-      current.push({
-        id: g.id,
-        kind: g.kind,
-        isSubnet: true,
-        children: [],
-        raw: g.raw,
-      });
+      current.push(cloneGroupEntry(g, []));
       return;
     }
     var children = Array.isArray(g.children) ? g.children.slice() : [];
-    if (children.length > 0) {
-      current.push({
-        id: g.id,
-        kind: g.kind,
-        isSubnet: false,
-        children: children,
-        raw: g.raw,
-      });
+    if (children.length > 0 || g.hasDynamicSelector) {
+      current.push(cloneGroupEntry(g, children));
     }
   });
 
@@ -485,14 +601,8 @@ function prunePolicyGroups(candidateGroups, baseKnown) {
       if (kept.length !== g.children.length) {
         changed = true;
       }
-      if (kept.length > 0) {
-        next.push({
-          id: g.id,
-          kind: g.kind,
-          isSubnet: false,
-          children: kept,
-          raw: g.raw,
-        });
+      if (kept.length > 0 || g.hasDynamicSelector) {
+        next.push(cloneGroupEntry(g, kept));
       } else {
         changed = true;
       }
@@ -503,10 +613,10 @@ function prunePolicyGroups(candidateGroups, baseKnown) {
     }
   }
 
-  // 2. Grounding check: drop pure group-only cycles that cannot reach any baseKnown target or subnet group
+  // 2. Grounding check: drop pure group-only cycles that cannot reach any baseKnown target, subnet, or dynamic-selector group
   var reachable = deepMerge({}, baseKnown);
   current.forEach(function (g) {
-    if (g.isSubnet) {
+    if (g.isSubnet || g.hasDynamicSelector) {
       reachable[g.id] = true;
     }
   });
@@ -540,22 +650,19 @@ function prunePolicyGroups(candidateGroups, baseKnown) {
     current = current
       .map(function (g) {
         if (g.isSubnet) return g;
-        return {
-          id: g.id,
-          kind: g.kind,
-          isSubnet: false,
-          children: g.children.filter(function (c) {
+        return cloneGroupEntry(
+          g,
+          g.children.filter(function (c) {
             return (
               c !== g.id &&
               Object.prototype.hasOwnProperty.call(finalKnown, c) &&
               !!finalKnown[c]
             );
           }),
-          raw: g.raw,
-        };
+        );
       })
       .filter(function (g) {
-        return g.isSubnet || g.children.length > 0;
+        return g.isSubnet || g.hasDynamicSelector || g.children.length > 0;
       });
   }
 
@@ -721,6 +828,9 @@ function buildClientPolicyGraph(target, config, activeNodes, overlay) {
           id: meta.id,
           kind: "extra",
           isSubnet: meta.isSubnet,
+          hasDynamicSelector: meta.hasDynamicSelector,
+          groupType: meta.groupType,
+          options: meta.options,
           children: meta.children,
           raw: line,
         });
@@ -2024,17 +2134,28 @@ function dropSurgeRulesWithUnknownPolicy(lines) {
         }
         return line;
       }
-      if (section === "Proxy Group" && line.indexOf(" = ") > 0) {
-        var name = line.slice(0, line.indexOf(" = "));
-        var parts = line.slice(line.indexOf(" = ") + 3).split(",").map(function (x) { return x.trim(); });
-        var type = parts.shift();
-        if (type === "subnet") return line;
-        var kept = parts.filter(function (x) { return x.indexOf("=") !== -1 || known[x]; });
-        var members = kept.filter(function (x) { return x.indexOf("=") === -1; });
-        if (kept.length === parts.length) return line;
+      if (section === "Proxy Group") {
+        var gMeta = parseSurgeGroupLineMeta(line);
+        if (!gMeta || gMeta.isSubnet) return line;
+        var keptMembers = gMeta.children.filter(function (x) {
+          return x !== gMeta.id && !!known[x];
+        });
+        if (keptMembers.length === gMeta.children.length) {
+          if (keptMembers.length === 0 && !gMeta.hasDynamicSelector) {
+            changed = true;
+            return "# [skipped: no available members] " + line;
+          }
+          return line;
+        }
         changed = true;
-        if (!members.length) return "# [skipped: no available members] " + line;
-        return name + " = " + type + ", " + kept.join(", ");
+        if (keptMembers.length === 0 && !gMeta.hasDynamicSelector) {
+          return "# [skipped: no available members] " + line;
+        }
+        return (
+          gMeta.id +
+          " = " +
+          [gMeta.groupType].concat(keptMembers, gMeta.options).join(", ")
+        );
       }
       return line;
     });
@@ -2052,8 +2173,12 @@ function dropSurgeRulesWithUnknownPolicy(lines) {
     var m = /^\[(.+)\]$/.exec(trimmed);
     if (m) { sec = m[1]; return; }
     if (!trimmed || trimmed.charAt(0) === "#" || trimmed.charAt(0) === ";") return;
-    if ((sec === "Proxy" || sec === "Proxy Group") && line.indexOf(" = ") > 0) {
-      finalKnown[line.slice(0, line.indexOf(" = ")).trim()] = true;
+    if (sec === "Proxy" || sec === "Proxy Group") {
+      var eqIdx = line.indexOf(" = ");
+      if (eqIdx <= 0) eqIdx = line.indexOf("=");
+      if (eqIdx > 0) {
+        finalKnown[line.slice(0, eqIdx).trim()] = true;
+      }
     }
   });
 
@@ -2254,6 +2379,9 @@ function generateSurge(config, proxies, clientOverlay) {
         id: meta.id,
         kind: "extra",
         isSubnet: meta.isSubnet,
+        hasDynamicSelector: meta.hasDynamicSelector,
+        groupType: meta.groupType,
+        options: meta.options,
         children: meta.children,
         raw: line,
       });
@@ -2331,7 +2459,17 @@ function generateSurge(config, proxies, clientOverlay) {
   });
   resolvedSurgeGroups.forEach(function (entry) {
     if (entry.kind !== "extra") return;
-    lines.push(entry.raw);
+    if (entry.isSubnet) {
+      lines.push(entry.raw);
+      return;
+    }
+    var children = Array.isArray(entry.children) ? entry.children : [];
+    var options = Array.isArray(entry.options) ? entry.options : [];
+    if (children.length === 0 && !entry.hasDynamicSelector) {
+      return;
+    }
+    var parts = [entry.groupType || "select"].concat(children, options);
+    lines.push(entry.id + " = " + parts.join(", "));
   });
   lines.push("");
 

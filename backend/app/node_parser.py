@@ -1270,7 +1270,10 @@ def is_surge_compatible(outbound: dict[str, Any]) -> bool:
         raw_port_s = raw_port.strip()
         if not re.fullmatch(r"[0-9]+", raw_port_s):
             return False
-        port = int(raw_port_s)
+        normalized = raw_port_s.lstrip("0") or "0"
+        if len(normalized) > 5:
+            return False
+        port = int(normalized)
     else:
         return False
     if not t or not server or not (1 <= port <= 65535):
