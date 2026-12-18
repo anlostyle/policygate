@@ -132,7 +132,7 @@ func (m *Manager) choose(ctx context.Context, all bool) provider {
 		probe, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 		if data, e := p.driver.Call(probe, "GET", "/v1/dns/status", nil); e == nil {
-			p.status = api.Copy(data, "enabled", "running", "listen", "upstream", "rewrites_count", "log_size", "log_capacity", "cache_entries", "num_dns_queries", "num_rewritten", "num_errors", "avg_processing_time_ms")
+			p.status = api.Copy(data, "enabled", "running", "listen", "upstream", "fallback_upstreams", "primary_degraded", "rewrites_count", "log_size", "log_capacity", "cache_entries", "num_dns_queries", "num_rewritten", "num_errors", "avg_processing_time_ms")
 		}
 	}
 	p.effective = p.configured
@@ -298,6 +298,7 @@ func (m *Manager) Status(ctx context.Context) api.M {
 		if upstream := api.S(p.status, "upstream"); upstream != "" {
 			out["upstream_dns"] = []string{upstream}
 		}
+		out["fallback_dns"] = api.Strings(p.status["fallback_upstreams"])
 	case "adguard":
 		if p.agh.base != "" {
 			m.stats(ctx, p.agh, out)

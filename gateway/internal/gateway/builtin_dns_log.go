@@ -81,7 +81,7 @@ func (l *dnsQueryLog) query(search, status string, limit int, before time.Time) 
 				continue
 			}
 		case "processed":
-			if e.Reason != "Upstream" || e.Cached {
+			if (e.Reason != "Upstream" && e.Reason != "Fallback") || e.Cached {
 				continue
 			}
 		default:

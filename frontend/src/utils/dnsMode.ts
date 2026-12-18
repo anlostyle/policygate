@@ -80,6 +80,8 @@ export interface BuiltinStatusSummary {
   running: boolean;
   listen: string;
   upstream: string;
+  fallbackUpstreams: string[];
+  primaryDegraded: boolean;
   rewritesCount: number;
   numQueries: number;
   numRewritten: number;
@@ -330,6 +332,9 @@ export function getQuerylogBadge(
     if (row.cached) {
       return { label: "缓存命中", bg: "var(--good-soft)", fg: "var(--good-ink)" };
     }
+    if (reason === "fallback") {
+      return { label: "备用转发", bg: "var(--warning-soft)", fg: "var(--warning-ink)" };
+    }
     return { label: "已转发", bg: "var(--chip)", fg: "var(--text-secondary)" };
   }
 
@@ -370,6 +375,18 @@ export function getBuiltinStatusSummary(
   const listen = status?.listen || b.listen || ":53";
   const upstream =
     status?.upstream || status?.upstream_dns?.[0] || b.upstream || "127.0.0.1:1053";
+  const rawFallbacks =
+    Array.isArray(status?.fallback_dns) && status.fallback_dns.length > 0
+      ? status.fallback_dns
+      : Array.isArray(status?.fallback_upstreams)
+      ? status.fallback_upstreams
+      : Array.isArray(b.fallback_upstreams)
+      ? b.fallback_upstreams
+      : [];
+  const fallbackUpstreams = rawFallbacks.filter(
+    (item): item is string => typeof item === "string" && item.trim().length > 0
+  );
+  const primaryDegraded = Boolean(status?.primary_degraded ?? b.primary_degraded ?? false);
   const rewritesCount =
     typeof status?.rewrites_count === "number"
       ? status.rewrites_count
@@ -424,6 +441,8 @@ export function getBuiltinStatusSummary(
     running,
     listen,
     upstream,
+    fallbackUpstreams,
+    primaryDegraded,
     rewritesCount,
     numQueries,
     numRewritten,

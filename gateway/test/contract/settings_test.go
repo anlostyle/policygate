@@ -58,7 +58,7 @@ func localControl(t *testing.T, degraded *atomic.Bool) string {
 			}
 			fmt.Fprintf(w, `{"singbox":{"version":%q,"tags":["with_quic"]},"network_mode":"pbr_return","active_config":{"path":"/unit/config.json","overlay":{"mixed_port":7766}}}`, version)
 		case "/v1/dns/status":
-			fmt.Fprint(w, `{"enabled":true,"running":true,"listen":":53","unlisted":"hidden"}`)
+			fmt.Fprint(w, `{"enabled":true,"running":true,"listen":":53","upstream":"127.0.0.1:1053","fallback_upstreams":["223.5.5.5:53","119.29.29.29:53"],"primary_degraded":true,"unlisted":"hidden"}`)
 		case "/v1/dns/rewrites":
 			fmt.Fprint(w, `{"ok":true,"items":[{"domain":"unit.example","answer":"203.0.113.4"}]}`)
 		case "/v1/dns/querylog":
@@ -223,8 +223,13 @@ func TestCT06SettingsDNS(t *testing.T) {
 	mode("runtime_settings.json", 0600)
 	cfg := get("dns/config")
 	check(t, cfg, "effective_provider", "builtin")
-	if _, ok := cfg["builtin_status"].(object)["unlisted"]; ok {
+	builtinStatus := cfg["builtin_status"].(object)
+	if _, ok := builtinStatus["unlisted"]; ok {
 		t.Fatal("status whitelist")
+	}
+	check(t, builtinStatus, "primary_degraded", true)
+	if fbs, ok := builtinStatus["fallback_upstreams"].([]any); !ok || len(fbs) != 2 || fbs[0] != "223.5.5.5:53" || fbs[1] != "119.29.29.29:53" {
+		t.Fatalf("builtin_status fallback_upstreams mismatch: %#v", builtinStatus["fallback_upstreams"])
 	}
 	check(t, put("dns/config", object{"dns_provider": "disabled"}), "effective_provider", "disabled")
 	check(t, get("dns/status"), "configured", false)
@@ -235,7 +240,17 @@ func TestCT06SettingsDNS(t *testing.T) {
 	mode("agh.env", 0600)
 	for _, provider := range []string{"builtin", "adguard"} {
 		check(t, put("dns/config", object{"dns_provider": provider}), "effective_provider", provider)
-		check(t, get("dns/status"), "reachable", true)
+		dnsStatus := get("dns/status")
+		check(t, dnsStatus, "reachable", true)
+		if provider == "builtin" {
+			check(t, dnsStatus, "primary_degraded", true)
+			if fbs, ok := dnsStatus["fallback_dns"].([]any); !ok || len(fbs) != 2 || fbs[0] != "223.5.5.5:53" || fbs[1] != "119.29.29.29:53" {
+				t.Fatalf("builtin /api/dns/status fallback_dns mismatch: %#v", dnsStatus["fallback_dns"])
+			}
+			if fbs, ok := dnsStatus["fallback_upstreams"].([]any); !ok || len(fbs) != 2 || fbs[0] != "223.5.5.5:53" {
+				t.Fatalf("builtin /api/dns/status fallback_upstreams mismatch: %#v", dnsStatus["fallback_upstreams"])
+			}
+		}
 		check(t, get("dns/querylog?limit=2")["items"].([]any)[0].(object), "domain", "unit.example")
 		check(t, get("dns/rewrites"), "configured", true)
 		rule := object{"domain": "unit.example", "answer": "203.0.113.4"}

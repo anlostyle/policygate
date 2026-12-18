@@ -1068,8 +1068,18 @@ export function DnsManager({
                 className="pp-card pg-spotlight-card pg-kpi-stagger p-3.5 space-y-1"
                 style={{ "--stagger-idx": 3 } as React.CSSProperties}
               >
-                <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                  监听与上游地址
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                    监听与上游地址
+                  </div>
+                  {builtinSummary.primaryDegraded && (
+                    <span
+                      className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0"
+                      style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+                    >
+                      主上游降级
+                    </span>
+                  )}
                 </div>
                 <div className="text-xs font-sans truncate" title={builtinSummary.listen}>
                   <span>监听：</span>
@@ -1083,6 +1093,18 @@ export function DnsManager({
                   <span>上游：</span>
                   <span className="font-mono tabular-nums">{builtinSummary.upstream}</span>
                 </div>
+                {builtinSummary.fallbackUpstreams.length > 0 && (
+                  <div
+                    className="text-[11px] font-sans truncate"
+                    style={{ color: "var(--text-muted)" }}
+                    title={builtinSummary.fallbackUpstreams.join(", ")}
+                  >
+                    <span>备用：</span>
+                    <span className="font-mono tabular-nums">
+                      {builtinSummary.fallbackUpstreams.join(", ")}
+                    </span>
+                  </div>
+                )}
               </div>
             </div>
           ) : (
@@ -2082,7 +2104,11 @@ export function DnsManager({
               >
                 <div className="font-semibold">内置 DNS 服务已就绪</div>
                 <div className="mono text-[11px] opacity-90">
-                  监听 {builtinSummary.listen} · 上游 sing-box {builtinSummary.upstream} · 重写规则 {builtinSummary.rewritesCount} 条
+                  监听 {builtinSummary.listen} · 上游 sing-box {builtinSummary.upstream}
+                  {builtinSummary.fallbackUpstreams.length > 0
+                    ? ` · 备用 ${builtinSummary.fallbackUpstreams.join(", ")}`
+                    : ""}
+                  {" · "}重写规则 {builtinSummary.rewritesCount} 条
                 </div>
               </div>
             ) : (

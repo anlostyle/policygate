@@ -1128,6 +1128,8 @@ export interface BuiltinDnsStatus {
   running: boolean;
   listen?: string;
   upstream?: string;
+  fallback_upstreams?: string[];
+  primary_degraded?: boolean;
   rewrites_count?: number;
   log_size?: number;
   log_capacity?: number;
@@ -1216,6 +1218,8 @@ export interface DnsStatusResponse {
   enabled?: boolean;
   listen?: string;
   upstream?: string;
+  fallback_upstreams?: string[];
+  primary_degraded?: boolean;
   rewrites_count?: number;
   log_size?: number;
   log_capacity?: number;

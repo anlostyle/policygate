@@ -13,6 +13,10 @@ func (s *Server) registerDNSRoutes() {
 		status := d.log.stats()
 		status["enabled"], status["running"] = d.cfg.Enabled, d.running.Load()
 		status["listen"], status["upstream"] = d.cfg.Listen, d.cfg.Upstream
+		fallbacks := make([]string, len(d.cfg.FallbackUpstreams))
+		copy(fallbacks, d.cfg.FallbackUpstreams)
+		status["fallback_upstreams"] = fallbacks
+		status["primary_degraded"] = d.primaryDegraded()
 		if d.tcp != nil {
 			status["listen"] = d.tcp.Addr().String()
 		}

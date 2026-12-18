@@ -100,6 +100,8 @@ test("builtin mode strictly hides protection toggle and AGH-only controls", () =
   const summary = getBuiltinStatusSummary(cfg, status);
   assert.equal(summary.listen, "0.0.0.0:53");
   assert.equal(summary.upstream, "127.0.0.1:1053");
+  assert.deepEqual(summary.fallbackUpstreams, []);
+  assert.equal(summary.primaryDegraded, false);
   assert.equal(summary.rewritesCount, 3);
   assert.equal(summary.numQueries, 120);
   assert.equal(summary.numRewritten, 14);
@@ -343,6 +345,10 @@ test("querylog status options and row badges align strictly with builtin vs AGH 
     getQuerylogBadge({ reason: "Upstream", status: "forwarded", rcode: "NOERROR", cached: true }, "builtin").label,
     "缓存命中"
   );
+  assert.deepEqual(
+    getQuerylogBadge({ reason: "Fallback", status: "forwarded", rcode: "NOERROR", cached: false }, "builtin"),
+    { label: "备用转发", bg: "var(--warning-soft)", fg: "var(--warning-ink)" }
+  );
   assert.equal(
     getQuerylogBadge({ reason: "Upstream", status: "nxdomain", rcode: "NXDOMAIN", cached: false }, "builtin").label,
     "NXDOMAIN"
@@ -480,4 +486,85 @@ test("regression: stale AGH config with builtin status vetoes protection control
     }),
     false
   );
+});
+
+test("getBuiltinStatusSummary reads fallback upstreams and primary_degraded from status or config", () => {
+  const fromFallbackDns = getBuiltinStatusSummary(null, {
+    configured: true,
+    reachable: true,
+    version: null,
+    running: true,
+    protection_enabled: false,
+    filtering_enabled: false,
+    upstream_dns: ["127.0.0.1:1053"],
+    fallback_dns: ["223.5.5.5:53", "119.29.29.29:53"],
+    primary_degraded: true,
+    cache_enabled: true,
+    cache_optimistic: false,
+    aaaa_disabled: false,
+    num_dns_queries: 10,
+    num_blocked_filtering: 0,
+    avg_processing_time_ms: 1.2,
+    cache_hit_ratio: null,
+    cache_hit_sample_size: 0,
+    cache_hit_source: null,
+    top_queried_domains: [],
+    top_clients: [],
+    error: null,
+  });
+  assert.deepEqual(fromFallbackDns.fallbackUpstreams, ["223.5.5.5:53", "119.29.29.29:53"]);
+  assert.equal(fromFallbackDns.primaryDegraded, true);
+
+  const fromStatusFallbackUpstreams = getBuiltinStatusSummary(null, {
+    configured: true,
+    reachable: true,
+    version: null,
+    running: true,
+    protection_enabled: false,
+    filtering_enabled: false,
+    upstream_dns: ["127.0.0.1:1053"],
+    fallback_dns: [],
+    fallback_upstreams: ["1.1.1.1:53"],
+    primary_degraded: false,
+    cache_enabled: true,
+    cache_optimistic: false,
+    aaaa_disabled: false,
+    num_dns_queries: 10,
+    num_blocked_filtering: 0,
+    avg_processing_time_ms: 1.2,
+    cache_hit_ratio: null,
+    cache_hit_sample_size: 0,
+    cache_hit_source: null,
+    top_queried_domains: [],
+    top_clients: [],
+    error: null,
+  });
+  assert.deepEqual(fromStatusFallbackUpstreams.fallbackUpstreams, ["1.1.1.1:53"]);
+  assert.equal(fromStatusFallbackUpstreams.primaryDegraded, false);
+
+  const fromConfigBuiltinStatus = getBuiltinStatusSummary(
+    {
+      configured: false,
+      source: "none",
+      url: "",
+      username: "",
+      password_set: false,
+      timeout_seconds: 5,
+      dns_provider: "builtin",
+      effective_provider: "builtin",
+      builtin_available: true,
+      builtin_status: {
+        enabled: true,
+        running: true,
+        listen: ":53",
+        upstream: "127.0.0.1:1053",
+        fallback_upstreams: ["223.5.5.5:53"],
+        primary_degraded: true,
+      },
+      supports_protection: false,
+    },
+    null
+  );
+  assert.deepEqual(fromConfigBuiltinStatus.fallbackUpstreams, ["223.5.5.5:53"]);
+  assert.equal(fromConfigBuiltinStatus.primaryDegraded, true);
 });
