@@ -115,37 +115,45 @@ func startTestDNS(t *testing.T) (*Server, *fakeDNS) {
 	return s, f
 }
 
-func dnsExchange(t *testing.T, d *builtinDNS, network string, pkt []byte) dnsMessage {
-	t.Helper()
+func dnsExchangeErr(d *builtinDNS, network string, pkt []byte) (dnsMessage, error) {
 	conn, err := net.DialTimeout(network, d.tcp.Addr().String(), time.Second)
 	if err != nil {
-		t.Fatal(err)
+		return dnsMessage{}, err
 	}
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(2 * time.Second))
 	var reply []byte
 	if network == "udp" {
 		if _, err := conn.Write(pkt); err != nil {
-			t.Fatal(err)
+			return dnsMessage{}, err
 		}
 		b := make([]byte, 65535)
 		n, err := conn.Read(b)
 		if err != nil {
-			t.Fatal(err)
+			return dnsMessage{}, err
 		}
 		reply = b[:n]
 	} else {
 		if err := writeDNSFrame(conn, pkt); err != nil {
-			t.Fatal(err)
+			return dnsMessage{}, err
 		}
 		reply, err = readDNSFrame(conn)
 		if err != nil {
-			t.Fatal(err)
+			return dnsMessage{}, err
 		}
 	}
 	m, err := parseDNS(reply, true)
 	if err != nil || m.id != dnsBE.Uint16(pkt) {
-		t.Fatalf("bad reply %x: %v", reply, err)
+		return dnsMessage{}, fmt.Errorf("bad reply %x: %v", reply, err)
+	}
+	return m, nil
+}
+
+func dnsExchange(t *testing.T, d *builtinDNS, network string, pkt []byte) dnsMessage {
+	t.Helper()
+	m, err := dnsExchangeErr(d, network, pkt)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return m
 }
@@ -461,24 +469,24 @@ func TestBuiltinDNSCacheLifetime(t *testing.T) {
 	}
 	key := string(pkt[2:])
 	cache := dnsCache{entries: make(map[string]dnsCacheEntry)}
-	_, generation := cache.lookup(key, q)
-	cache.put(key, generation, q, m, out)
+	_, _, _, generation := cache.lookup(key, q)
+	cache.put(key, generation, q, m, out, "223.5.5.5:53", "Fallback")
 	entry := cache.entries[key]
 	entry.stored = time.Now().Add(-10 * time.Second)
 	cache.entries[key] = entry
 	q.id++
-	hit, _ := cache.lookup(key, q)
+	hit, hitUpstream, hitReason, _ := cache.lookup(key, q)
 	got, err := parseDNS(hit, true)
-	if err != nil || got.id != q.id || len(got.answers) != 1 || got.answers[0].TTL != 50 {
-		t.Fatalf("cached reply %+v, %v", got, err)
+	if err != nil || got.id != q.id || len(got.answers) != 1 || got.answers[0].TTL != 50 || hitUpstream != "223.5.5.5:53" || hitReason != "Fallback" {
+		t.Fatalf("cached reply %+v upstream=%q reason=%q, %v", got, hitUpstream, hitReason, err)
 	}
 	entry.stored = time.Now().Add(-61 * time.Second)
 	cache.entries[key] = entry
-	if expired, _ := cache.lookup(key, q); expired != nil {
+	if expired, _, _, _ := cache.lookup(key, q); expired != nil {
 		t.Fatal("served expired entry")
 	}
 	cache.clear()
-	cache.put(key, generation, q, m, out)
+	cache.put(key, generation, q, m, out, "223.5.5.5:53", "Fallback")
 	if cache.size() != 0 {
 		t.Fatal("stale in-flight response repopulated cache")
 	}
@@ -593,6 +601,20 @@ func TestBuiltinDNSFallbackConfigAndFailClosed(t *testing.T) {
 		t.Fatalf("unexpected bare IP config: %+v", cfg.DNS)
 	}
 
+	// Env fallback list caps at maxBuiltinDNSFallbackUpstreams (5) after dedup & excluding primary.
+	t.Setenv("GATEWAY_BUILTIN_DNS_UPSTREAM", "127.0.0.1:1053")
+	t.Setenv("GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS", "127.0.0.1:1053,1.1.1.1,1.1.1.1:53,2.2.2.2,3.3.3.3,4.4.4.4,5.5.5.5,6.6.6.6,7.7.7.7")
+	cfg = LoadConfig()
+	wantCapped := []string{"1.1.1.1:53", "2.2.2.2:53", "3.3.3.3:53", "4.4.4.4:53", "5.5.5.5:53"}
+	if len(cfg.DNS.FallbackUpstreams) != maxBuiltinDNSFallbackUpstreams {
+		t.Fatalf("expected %d capped fallbacks, got %+v", maxBuiltinDNSFallbackUpstreams, cfg.DNS.FallbackUpstreams)
+	}
+	for i := range wantCapped {
+		if cfg.DNS.FallbackUpstreams[i] != wantCapped[i] {
+			t.Fatalf("capped fallback[%d] = %q, want %q", i, cfg.DNS.FallbackUpstreams[i], wantCapped[i])
+		}
+	}
+
 	// Fail-Closed: invalid fallback upstream must reject Start().
 	for _, bad := range []string{"1.2.3.4:99999", "bad::addr::1", "http://1.1.1.1", "127.0.0.1:0", "127.0.0.1:abc"} {
 		d := newBuiltinDNS(builtinDNSConfig{
@@ -680,7 +702,7 @@ func TestBuiltinDNSFallbackBehavior(t *testing.T) {
 	if total != 1 || len(rows) != 1 || rows[0].Reason != "Fallback" || rows[0].Upstream != fallback.addr || rows[0].Status != "forwarded" || rows[0].Cached {
 		t.Fatalf("unexpected fallback querylog: total=%d rows=%+v", total, rows)
 	}
-	// Second query must hit cache without touching primary or fallback.
+	// Second query must hit cache without touching primary or fallback, preserving Fallback metadata.
 	pBefore, fbBefore := primary.udpCount.Load(), fallback.udpCount.Load()
 	timeoutPkt[1]++
 	m = dnsExchange(t, d, "udp", timeoutPkt)
@@ -689,6 +711,10 @@ func TestBuiltinDNSFallbackBehavior(t *testing.T) {
 	}
 	if primary.udpCount.Load() != pBefore || fallback.udpCount.Load() != fbBefore {
 		t.Fatalf("expected cache hit after fallback")
+	}
+	cachedRows, cachedTotal := d.log.query("timeout.test", "cached", 10, time.Time{})
+	if cachedTotal != 1 || len(cachedRows) != 1 || !cachedRows[0].Cached || cachedRows[0].Reason != "Fallback" || cachedRows[0].Upstream != fallback.addr {
+		t.Fatalf("cached fallback querylog lost source metadata: total=%d rows=%+v", cachedTotal, cachedRows)
 	}
 
 	// 3. SERVFAIL and REFUSED trigger fallback.
@@ -845,7 +871,11 @@ func TestBuiltinDNSCircuitBreakerAndHalfOpen(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			reply := dnsExchange(t, d, "udp", dnsTestQuery(fmt.Sprintf("probe-%d.test", idx), 1, false))
+			reply, err := dnsExchangeErr(d, "udp", dnsTestQuery(fmt.Sprintf("probe-%d.test", idx), 1, false))
+			if err != nil {
+				errs <- fmt.Errorf("probe-%d exchange error: %w", idx, err)
+				return
+			}
 			if reply.flags&15 != 0 || len(reply.answers) != 1 {
 				errs <- fmt.Errorf("probe-%d failed: %+v", idx, reply)
 			}
@@ -871,5 +901,373 @@ func TestBuiltinDNSCircuitBreakerAndHalfOpen(t *testing.T) {
 	m = dnsExchange(t, d, "udp", dnsTestQuery("recovered.test", 1, false))
 	if m.flags&15 != 0 || len(m.answers) != 1 || m.answers[0].Value != "192.0.2.1" {
 		t.Fatalf("expected primary answer after recovery: %+v", m)
+	}
+}
+
+func TestBuiltinDNSPrimaryDegradedDuringInFlightProbe(t *testing.T) {
+	var primaryDown atomic.Bool
+	primaryDown.Store(true)
+	probeEntered := make(chan struct{}, 1)
+	releaseProbe := make(chan struct{})
+	var gateProbe atomic.Bool
+
+	primary := startCustomFakeDNS(t, func(q dnsMessage, pkt []byte, tcp bool) []byte {
+		if gateProbe.Load() {
+			select {
+			case probeEntered <- struct{}{}:
+			default:
+			}
+			<-releaseProbe
+		}
+		if primaryDown.Load() {
+			return q.reply(pkt, 2, nil)
+		}
+		return q.reply(pkt, 0, []dnsAnswer{{"A", "192.0.2.1", 60}})
+	})
+	fallback := startCustomFakeDNS(t, func(q dnsMessage, pkt []byte, tcp bool) []byte {
+		return q.reply(pkt, 0, []dnsAnswer{{"A", "198.51.100.2", 60}})
+	})
+
+	cooldown := 80 * time.Millisecond
+	s := startTestDNSWithFallbacks(t, primary.addr, []string{fallback.addr}, 2, cooldown, 2*time.Second)
+	d := s.dns
+	call := dnsControl(t, s)
+
+	for i := 0; i < 2; i++ {
+		dnsExchange(t, d, "udp", dnsTestQuery(fmt.Sprintf("open-%d.test", i), 1, false))
+	}
+	if call("GET", "status", "", 200)["primary_degraded"] != true {
+		t.Fatal("expected primary_degraded=true after opening breaker")
+	}
+
+	// Expire cooldown, allow primary to recover, but pause the half-open probe in flight.
+	primaryDown.Store(false)
+	gateProbe.Store(true)
+	time.Sleep(cooldown + 25*time.Millisecond)
+
+	probeDone := make(chan error, 1)
+	go func() {
+		reply, err := dnsExchangeErr(d, "udp", dnsTestQuery("inflight-probe.test", 1, false))
+		if err != nil {
+			probeDone <- err
+			return
+		}
+		if reply.flags&15 != 0 || len(reply.answers) != 1 || reply.answers[0].Value != "192.0.2.1" {
+			probeDone <- fmt.Errorf("unexpected probe reply: %+v", reply)
+			return
+		}
+		probeDone <- nil
+	}()
+
+	select {
+	case <-probeEntered:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for half-open probe to enter primary")
+	}
+
+	// While half-open probe is in flight, primaryDegraded() must remain true.
+	if !d.primaryDegraded() || call("GET", "status", "", 200)["primary_degraded"] != true {
+		close(releaseProbe)
+		t.Fatal("expected primary_degraded=true while half-open probe is in flight")
+	}
+
+	// Concurrent query during in-flight probe must bypass primary and hit fallback.
+	fbReply := dnsExchange(t, d, "udp", dnsTestQuery("during-probe.test", 1, false))
+	if fbReply.flags&15 != 0 || len(fbReply.answers) != 1 || fbReply.answers[0].Value != "198.51.100.2" {
+		close(releaseProbe)
+		t.Fatalf("expected fallback reply during in-flight probe, got %+v", fbReply)
+	}
+
+	close(releaseProbe)
+	if err := <-probeDone; err != nil {
+		t.Fatal(err)
+	}
+	if d.primaryDegraded() || call("GET", "status", "", 200)["primary_degraded"] != false {
+		t.Fatal("expected primary_degraded=false after half-open probe succeeded")
+	}
+}
+
+func TestBuiltinDNSFailedReplyUpstreamAndRefusedStatus(t *testing.T) {
+	primary := startCustomFakeDNS(t, func(q dnsMessage, pkt []byte, tcp bool) []byte {
+		switch q.name {
+		case "refused-then-timeout.test":
+			return q.reply(pkt, 5, nil) // REFUSED
+		case "servfail-then-timeout.test":
+			return q.reply(pkt, 2, nil) // SERVFAIL
+		case "all-timeout.test":
+			return nil
+		}
+		return q.reply(pkt, 0, []dnsAnswer{{"A", "192.0.2.1", 60}})
+	})
+	fallback := startCustomFakeDNS(t, func(q dnsMessage, pkt []byte, tcp bool) []byte {
+		return nil // always times out
+	})
+
+	s := startTestDNSWithFallbacks(t, primary.addr, []string{fallback.addr}, 100, time.Minute, 100*time.Millisecond)
+	d := s.dns
+
+	// Primary returns REFUSED, fallback times out -> client receives REFUSED wire packet from primary,
+	// and querylog records primary.addr with status="refused" and rcode="REFUSED".
+	m := dnsExchange(t, d, "udp", dnsTestQuery("refused-then-timeout.test", 1, false))
+	if m.flags&15 != 5 {
+		t.Fatalf("expected REFUSED rcode 5, got %+v", m)
+	}
+	rows, total := d.log.query("refused-then-timeout.test", "refused", 10, time.Time{})
+	if total != 1 || len(rows) != 1 || rows[0].Status != "refused" || rows[0].RCode != "REFUSED" || rows[0].Upstream != primary.addr || rows[0].Reason != "UpstreamError" {
+		t.Fatalf("unexpected refused log entry: total=%d rows=%+v", total, rows)
+	}
+	errRows, errTotal := d.log.query("refused-then-timeout.test", "error", 10, time.Time{})
+	if errTotal != 1 || len(errRows) != 1 {
+		t.Fatalf("expected status=error to include refused entry: total=%d rows=%+v", errTotal, errRows)
+	}
+
+	// Primary returns SERVFAIL, fallback times out -> querylog records primary.addr (source of forwarded wire).
+	m = dnsExchange(t, d, "udp", dnsTestQuery("servfail-then-timeout.test", 1, false))
+	if m.flags&15 != 2 {
+		t.Fatalf("expected SERVFAIL rcode 2, got %+v", m)
+	}
+	rows, _ = d.log.query("servfail-then-timeout.test", "servfail", 10, time.Time{})
+	if len(rows) != 1 || rows[0].Upstream != primary.addr || rows[0].RCode != "SERVFAIL" || rows[0].Status != "servfail" {
+		t.Fatalf("unexpected servfail log entry: %+v", rows)
+	}
+
+	// Both time out (no wire response) -> synthetic SERVFAIL logged with last attempted upstream (fallback).
+	m = dnsExchange(t, d, "udp", dnsTestQuery("all-timeout.test", 1, false))
+	if m.flags&15 != 2 {
+		t.Fatalf("expected synthetic SERVFAIL rcode 2, got %+v", m)
+	}
+	rows, _ = d.log.query("all-timeout.test", "all", 10, time.Time{})
+	if len(rows) != 1 || rows[0].Upstream != fallback.addr || rows[0].Status != "servfail" {
+		t.Fatalf("unexpected all-timeout log entry: %+v", rows)
+	}
+}
+
+func TestValidateDNSUpstream(t *testing.T) {
+	valid := []struct {
+		in   string
+		want string
+	}{
+		{"127.0.0.1:1053", "127.0.0.1:1053"},
+		{" 223.5.5.5 ", "223.5.5.5:53"},
+		{"2001:4860:4860::8888", "[2001:4860:4860::8888]:53"},
+		{"[2001:4860:4860::8888]", "[2001:4860:4860::8888]:53"},
+		{"[2001:4860:4860:0:0:0:0:8888]:5353", "[2001:4860:4860::8888]:5353"},
+		{"[::1]:53", "[::1]:53"},
+		{"dns.google", "dns.google:53"},
+		{"DNS.Google.:5353", "dns.google:5353"},
+		{"localhost:1053", "localhost:1053"},
+		{"localhost", "localhost:53"},
+	}
+	for _, tc := range valid {
+		got, err := validateDNSUpstream(tc.in)
+		if err != nil || got != tc.want {
+			t.Fatalf("validateDNSUpstream(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"   ",
+		"http://1.1.1.1",
+		"1.1.1.1/dns-query",
+		"1.1.1.1 2.2.2.2",
+		"1.1.1.1\n2.2.2.2",
+		"127.0.0.1:0",
+		"127.0.0.1:65536",
+		"1.2.3.4:99999",
+		"127.0.0.1:abc",
+		"127.0.0.1:+53",
+		"127.0.0.1:",
+		":53",
+		"fe80::1%eth0",
+		"[fe80::1%eth0]:53",
+		"[127.0.0.1]:53",
+		"[dns.google]:53",
+		"bad::addr::1",
+		"999.999.999.999:53",
+		"1.2.3.4.5",
+		"-bad.example:53",
+	}
+	for _, bad := range invalid {
+		if got, err := validateDNSUpstream(bad); err == nil {
+			t.Fatalf("validateDNSUpstream(%q) unexpectedly succeeded with %q", bad, got)
+		}
+	}
+}
+
+func TestBuiltinDNSUpstreamsHotUpdatePersistAndReset(t *testing.T) {
+	var envPrimaryDown atomic.Bool
+	envPrimary := startCustomFakeDNS(t, func(q dnsMessage, pkt []byte, tcp bool) []byte {
+		if envPrimaryDown.Load() {
+			return q.reply(pkt, 2, nil)
+		}
+		return q.reply(pkt, 0, []dnsAnswer{{"A", "192.0.2.10", 120}})
+	})
+	envFallback := startCustomFakeDNS(t, func(q dnsMessage, pkt []byte, tcp bool) []byte {
+		return q.reply(pkt, 0, []dnsAnswer{{"A", "198.51.100.10", 120}})
+	})
+	newPrimary := startCustomFakeDNS(t, func(q dnsMessage, pkt []byte, tcp bool) []byte {
+		return q.reply(pkt, 0, []dnsAnswer{{"A", "203.0.113.55", 120}})
+	})
+	newFallback := startCustomFakeDNS(t, func(q dnsMessage, pkt []byte, tcp bool) []byte {
+		return q.reply(pkt, 0, []dnsAnswer{{"A", "203.0.113.66", 120}})
+	})
+
+	dir := t.TempDir()
+	rewritesPath := filepath.Join(dir, "dns-rewrites.json")
+	upstreamsPath := filepath.Join(dir, "dns-upstreams.json")
+
+	newServer := func() *Server {
+		cfg := Config{Token: "test-only", MaxRequestBytes: 4096, DNS: builtinDNSConfig{
+			Enabled:           true,
+			Listen:            "127.0.0.1:0",
+			Upstream:          envPrimary.addr,
+			FallbackUpstreams: []string{envFallback.addr},
+			RewritesPath:      rewritesPath,
+			LogCapacity:       200,
+			Timeout:           200 * time.Millisecond,
+			FailoverThreshold: 2,
+			FailoverCooldown:  time.Minute,
+		}}
+		s := NewServer(cfg, nil, nil, nil, "test")
+		if err := s.dns.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
+	s := newServer()
+	t.Cleanup(func() { s.dns.Shutdown(context.Background()) })
+	call := dnsControl(t, s)
+
+	// Initial status comes from env.
+	status := call("GET", "status", "", 200)
+	if status["upstreams_source"] != "env" || status["upstream"] != envPrimary.addr || int(status["max_fallback_upstreams"].(float64)) != maxBuiltinDNSFallbackUpstreams {
+		t.Fatalf("unexpected initial status: %+v", status)
+	}
+
+	// Populate cache and open circuit breaker on env primary.
+	qPkt := dnsTestQuery("switch.test", 1, false)
+	m := dnsExchange(t, s.dns, "udp", qPkt)
+	if m.answers[0].Value != "192.0.2.10" {
+		t.Fatalf("expected env primary answer, got %+v", m)
+	}
+	if s.dns.cache.size() != 1 {
+		t.Fatalf("expected 1 cached entry before switch")
+	}
+	envPrimaryDown.Store(true)
+	for i := 0; i < 2; i++ {
+		dnsExchange(t, s.dns, "udp", dnsTestQuery(fmt.Sprintf("trip-%d.test", i), 1, false))
+	}
+	if call("GET", "status", "", 200)["primary_degraded"] != true {
+		t.Fatal("expected primary_degraded=true before upstream update")
+	}
+
+	// Invalid updates return 400.
+	call("PUT", "upstreams", `{"upstream":"","fallback_upstreams":[]}`, 400)
+	call("PUT", "upstreams", `{"upstream":"http://1.1.1.1","fallback_upstreams":[]}`, 400)
+	call("PUT", "upstreams", `{"upstream":"127.0.0.1:1053","fallback_upstreams":["1.1.1.1","2.2.2.2","3.3.3.3","4.4.4.4","5.5.5.5","6.6.6.6"]}`, 400)
+	call("PUT", "upstreams", `{"upstream":"127.0.0.1:1053","fallback_upstreams":["bad::addr::1"]}`, 400)
+
+	// Valid PUT hot-switches upstreams, deduplicates + removes primary duplicate, persists 0600, clears cache & resets breaker.
+	putBody := fmt.Sprintf(`{"upstream":%q,"fallback_upstreams":[%q,%q,%q]}`, newPrimary.addr, newPrimary.addr, newFallback.addr, newFallback.addr)
+	res := call("PUT", "upstreams", putBody, 200)
+	if res["upstream"] != newPrimary.addr || res["upstreams_source"] != "file" {
+		t.Fatalf("unexpected PUT response: %+v", res)
+	}
+	fbs := res["fallback_upstreams"].([]any)
+	if len(fbs) != 1 || fbs[0] != newFallback.addr {
+		t.Fatalf("unexpected deduplicated fallbacks: %+v", fbs)
+	}
+	if s.dns.cache.size() != 0 {
+		t.Fatal("cache should be cleared after PUT /v1/dns/upstreams")
+	}
+	status = call("GET", "status", "", 200)
+	if status["primary_degraded"] != false || status["upstreams_source"] != "file" || status["upstream"] != newPrimary.addr {
+		t.Fatalf("status did not reflect updated upstreams: %+v", status)
+	}
+	info, err := os.Stat(upstreamsPath)
+	if err != nil {
+		t.Fatalf("expected persisted upstreams file at %s: %v", upstreamsPath, err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("expected 0600 permissions on %s, got %v", upstreamsPath, info.Mode().Perm())
+	}
+
+	// Immediately routes same domain to new primary (cache was cleared).
+	qPkt[1]++
+	m = dnsExchange(t, s.dns, "udp", qPkt)
+	if m.answers[0].Value != "203.0.113.55" {
+		t.Fatalf("expected new primary answer immediately, got %+v", m)
+	}
+
+	// Concurrent reads during updates must be race-free.
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := 0; j < 5; j++ {
+				if _, err := dnsExchangeErr(s.dns, "udp", dnsTestQuery(fmt.Sprintf("race-%d-%d.test", idx, j), 1, false)); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}(i)
+	}
+	for i := 0; i < 3; i++ {
+		call("PUT", "upstreams", putBody, 200)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	// Restarting builtinDNS reloads persisted dns-upstreams.json.
+	s.dns.Shutdown(context.Background())
+	s2 := newServer()
+	t.Cleanup(func() { s2.dns.Shutdown(context.Background()) })
+	call2 := dnsControl(t, s2)
+	status2 := call2("GET", "status", "", 200)
+	if status2["upstreams_source"] != "file" || status2["upstream"] != newPrimary.addr {
+		t.Fatalf("restarted server did not reload persisted upstreams: %+v", status2)
+	}
+	m = dnsExchange(t, s2.dns, "udp", dnsTestQuery("after-restart.test", 1, false))
+	if m.answers[0].Value != "203.0.113.55" {
+		t.Fatalf("restarted server did not route to persisted primary: %+v", m)
+	}
+
+	// DELETE /v1/dns/upstreams removes file, reverts to env, clears cache, and is idempotent.
+	envPrimaryDown.Store(false)
+	delRes := call2("DELETE", "upstreams", "", 200)
+	if delRes["upstreams_source"] != "env" || delRes["upstream"] != envPrimary.addr {
+		t.Fatalf("unexpected DELETE response: %+v", delRes)
+	}
+	if _, err := os.Stat(upstreamsPath); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to be removed on DELETE, err=%v", upstreamsPath, err)
+	}
+	call2("DELETE", "upstreams", "", 200) // idempotent
+	m = dnsExchange(t, s2.dns, "udp", dnsTestQuery("after-reset.test", 1, false))
+	if m.answers[0].Value != "192.0.2.10" {
+		t.Fatalf("expected env primary answer after reset, got %+v", m)
+	}
+
+	// Corrupted upstreams file must fail closed on Start().
+	if err := os.WriteFile(upstreamsPath, []byte("{bad json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dBad := newBuiltinDNS(builtinDNSConfig{
+		Enabled:      true,
+		Listen:       "127.0.0.1:0",
+		Upstream:     envPrimary.addr,
+		RewritesPath: rewritesPath,
+		LogCapacity:  200,
+		Timeout:      200 * time.Millisecond,
+	})
+	if err := dBad.Start(); err == nil {
+		dBad.Shutdown(context.Background())
+		t.Fatal("expected Start() to fail closed on corrupted dns-upstreams.json")
 	}
 }

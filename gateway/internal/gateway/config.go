@@ -346,16 +346,17 @@ func isLoopbackListenAddr(listenAddr string) bool {
 const (
 	defaultBuiltinDNSFailoverThreshold = 3
 	defaultBuiltinDNSFailoverCooldown  = 15 * time.Second
+	maxBuiltinDNSFallbackUpstreams     = 5
 )
 
 type builtinDNSConfig struct {
-	Enabled                        bool
-	Listen, Upstream, RewritesPath string
-	FallbackUpstreams              []string
-	LogCapacity                    int
-	Timeout                        time.Duration
-	FailoverThreshold              int
-	FailoverCooldown               time.Duration
+	Enabled                                       bool
+	Listen, Upstream, RewritesPath, UpstreamsPath string
+	FallbackUpstreams                             []string
+	LogCapacity                                   int
+	Timeout                                       time.Duration
+	FailoverThreshold                             int
+	FailoverCooldown                              time.Duration
 }
 
 func normalizeDNSUpstream(raw string) string {
@@ -387,7 +388,7 @@ func normalizeFallbackUpstreams(primary string, raw []string) []string {
 	if primary != "" {
 		seen[primary] = struct{}{}
 	}
-	out := make([]string, 0, len(raw))
+	out := make([]string, 0, min(len(raw), maxBuiltinDNSFallbackUpstreams))
 	for _, item := range raw {
 		addr := normalizeDNSUpstream(item)
 		if addr == "" {
@@ -398,8 +399,18 @@ func normalizeFallbackUpstreams(primary string, raw []string) []string {
 		}
 		seen[addr] = struct{}{}
 		out = append(out, addr)
+		if len(out) >= maxBuiltinDNSFallbackUpstreams {
+			break
+		}
 	}
 	return out
+}
+
+func defaultBuiltinDNSUpstreamsPath(rewritesPath string) string {
+	if strings.TrimSpace(rewritesPath) == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(rewritesPath), "dns-upstreams.json")
 }
 
 func loadBuiltinDNSConfig() builtinDNSConfig {
@@ -417,12 +428,18 @@ func loadBuiltinDNSConfig() builtinDNSConfig {
 	if raw := os.Getenv("GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS"); raw != "" {
 		rawFallbacks = strings.Split(raw, ",")
 	}
+	rewritesPath := envOrDefault("GATEWAY_BUILTIN_DNS_REWRITES_PATH", "/var/lib/policygate-gateway/dns-rewrites.json")
+	upstreamsPath := strings.TrimSpace(os.Getenv("GATEWAY_BUILTIN_DNS_UPSTREAMS_PATH"))
+	if upstreamsPath == "" {
+		upstreamsPath = defaultBuiltinDNSUpstreamsPath(rewritesPath)
+	}
 	return builtinDNSConfig{
 		Enabled:           enabled == "1" || strings.EqualFold(enabled, "true"),
 		Listen:            envOrDefault("GATEWAY_BUILTIN_DNS_LISTEN", ":53"),
 		Upstream:          upstream,
 		FallbackUpstreams: normalizeFallbackUpstreams(upstream, rawFallbacks),
-		RewritesPath:      envOrDefault("GATEWAY_BUILTIN_DNS_REWRITES_PATH", "/var/lib/policygate-gateway/dns-rewrites.json"),
+		RewritesPath:      rewritesPath,
+		UpstreamsPath:     upstreamsPath,
 		LogCapacity:       capacity,
 		Timeout:           time.Duration(ms) * time.Millisecond,
 		FailoverThreshold: defaultBuiltinDNSFailoverThreshold,

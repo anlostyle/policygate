@@ -1130,6 +1130,8 @@ export interface BuiltinDnsStatus {
   upstream?: string;
   fallback_upstreams?: string[];
   primary_degraded?: boolean;
+  upstreams_source?: "env" | "file";
+  max_fallback_upstreams?: number;
   rewrites_count?: number;
   log_size?: number;
   log_capacity?: number;
@@ -1138,6 +1140,19 @@ export interface BuiltinDnsStatus {
   num_rewritten?: number;
   num_errors?: number;
   avg_processing_time_ms?: number;
+}
+
+export interface BuiltinDnsUpstreamsUpdateRequest {
+  upstream: string;
+  fallback_upstreams: string[];
+}
+
+export interface BuiltinDnsUpstreamsResponse {
+  ok: boolean;
+  upstream: string;
+  fallback_upstreams: string[];
+  upstreams_source: "env" | "file";
+  message?: string;
 }
 
 export interface DnsConfigResponse {
@@ -1220,6 +1235,8 @@ export interface DnsStatusResponse {
   upstream?: string;
   fallback_upstreams?: string[];
   primary_degraded?: boolean;
+  upstreams_source?: "env" | "file";
+  max_fallback_upstreams?: number;
   rewrites_count?: number;
   log_size?: number;
   log_capacity?: number;

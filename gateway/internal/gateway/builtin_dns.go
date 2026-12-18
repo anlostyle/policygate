@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -22,7 +21,12 @@ type builtinDNS struct {
 	wg      sync.WaitGroup
 	running atomic.Bool
 
+	envUpstreams dnsUpstreamsSnapshot
+	upstreams    atomic.Pointer[dnsUpstreamsSnapshot]
+	upstreamsMu  sync.Mutex
+
 	breakerMu        sync.Mutex
+	breakerGen       uint64
 	primaryFailures  int
 	primaryOpenUntil time.Time
 	probing          bool
@@ -31,26 +35,26 @@ type builtinDNS struct {
 func newBuiltinDNS(cfg builtinDNSConfig) *builtinDNS {
 	cfg.Upstream = normalizeDNSUpstream(cfg.Upstream)
 	cfg.FallbackUpstreams = normalizeFallbackUpstreams(cfg.Upstream, cfg.FallbackUpstreams)
+	if cfg.UpstreamsPath == "" {
+		cfg.UpstreamsPath = defaultBuiltinDNSUpstreamsPath(cfg.RewritesPath)
+	}
 	if cfg.FailoverThreshold <= 0 {
 		cfg.FailoverThreshold = defaultBuiltinDNSFailoverThreshold
 	}
 	if cfg.FailoverCooldown <= 0 {
 		cfg.FailoverCooldown = defaultBuiltinDNSFailoverCooldown
 	}
-	d := &builtinDNS{cfg: cfg}
+	d := &builtinDNS{
+		cfg: cfg,
+		envUpstreams: dnsUpstreamsSnapshot{
+			Upstream:          cfg.Upstream,
+			FallbackUpstreams: cfg.FallbackUpstreams,
+			Source:            "env",
+		},
+	}
+	d.upstreams.Store(cloneUpstreamsSnapshot(d.envUpstreams))
 	d.rules.path = cfg.RewritesPath
 	return d
-}
-
-func validateDNSUpstream(addr string) error {
-	resolved, err := net.ResolveUDPAddr("udp", addr)
-	if err != nil {
-		return err
-	}
-	if resolved.Port <= 0 {
-		return fmt.Errorf("invalid DNS upstream port in %q", addr)
-	}
-	return nil
 }
 
 // Start once, before serving control requests. Choose the same ephemeral
@@ -62,23 +66,31 @@ func (d *builtinDNS) Start() error {
 	if err := d.rules.load(); err != nil {
 		return err
 	}
-	if err := validateDNSUpstream(d.cfg.Upstream); err != nil {
+	if err := d.loadUpstreams(); err != nil {
 		return err
 	}
-	for _, fb := range d.cfg.FallbackUpstreams {
-		if err := validateDNSUpstream(fb); err != nil {
-			return err
+	attempts := 1
+	if _, port, err := net.SplitHostPort(d.cfg.Listen); err == nil && port == "0" {
+		attempts = 8
+	}
+	var tcp net.Listener
+	var udp *net.UDPConn
+	var bindErr error
+	for i := 0; i < attempts; i++ {
+		tcp, bindErr = net.Listen("tcp", d.cfg.Listen)
+		if bindErr != nil {
+			return bindErr
 		}
-	}
-	tcp, err := net.Listen("tcp", d.cfg.Listen)
-	if err != nil {
-		return err
-	}
-	addr := tcp.Addr().(*net.TCPAddr)
-	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: addr.IP, Port: addr.Port, Zone: addr.Zone})
-	if err != nil {
+		addr := tcp.Addr().(*net.TCPAddr)
+		udp, bindErr = net.ListenUDP("udp", &net.UDPAddr{IP: addr.IP, Port: addr.Port, Zone: addr.Zone})
+		if bindErr == nil {
+			break
+		}
 		tcp.Close()
-		return err
+		tcp = nil
+	}
+	if bindErr != nil {
+		return bindErr
 	}
 	d.tcp, d.udp = tcp, udp
 	d.ctx, d.cancel = context.WithCancel(context.Background())
@@ -197,43 +209,57 @@ func isFailoverRCode(rcode uint16) bool {
 	return rcode == 2 || rcode == 5 // SERVFAIL or REFUSED
 }
 
+func (d *builtinDNS) resetBreaker() {
+	d.breakerMu.Lock()
+	d.breakerGen++
+	d.primaryFailures = 0
+	d.primaryOpenUntil = time.Time{}
+	d.probing = false
+	d.breakerMu.Unlock()
+}
+
 func (d *builtinDNS) primaryDegraded() bool {
-	if len(d.cfg.FallbackUpstreams) == 0 {
+	if len(d.currentUpstreams().FallbackUpstreams) == 0 {
 		return false
 	}
 	d.breakerMu.Lock()
+	probing := d.probing
 	openUntil := d.primaryOpenUntil
 	d.breakerMu.Unlock()
-	return !openUntil.IsZero() && time.Now().Before(openUntil)
+	return probing || (!openUntil.IsZero() && time.Now().Before(openUntil))
 }
 
-func (d *builtinDNS) beginPrimaryAttempt() (tryPrimary, isProbe bool) {
-	if len(d.cfg.FallbackUpstreams) == 0 {
-		return true, false
+func (d *builtinDNS) beginPrimaryAttempt(hasFallbacks bool) (tryPrimary, isProbe bool, breakerGen uint64) {
+	if !hasFallbacks {
+		return true, false, 0
 	}
 	now := time.Now()
 	d.breakerMu.Lock()
 	defer d.breakerMu.Unlock()
+	breakerGen = d.breakerGen
 	if d.primaryOpenUntil.IsZero() {
-		return true, false
+		return true, false, breakerGen
 	}
 	if now.Before(d.primaryOpenUntil) {
-		return false, false
+		return false, false, breakerGen
 	}
 	if d.probing {
-		return false, false
+		return false, false, breakerGen
 	}
 	d.probing = true
-	return true, true
+	return true, true, breakerGen
 }
 
-func (d *builtinDNS) recordPrimaryResult(ok, isProbe bool) {
-	if len(d.cfg.FallbackUpstreams) == 0 {
+func (d *builtinDNS) recordPrimaryResult(hasFallbacks, ok, isProbe bool, breakerGen uint64) {
+	if !hasFallbacks {
 		return
 	}
 	now := time.Now()
 	d.breakerMu.Lock()
 	defer d.breakerMu.Unlock()
+	if breakerGen != d.breakerGen {
+		return
+	}
 	if isProbe {
 		d.probing = false
 	}
@@ -314,94 +340,110 @@ type dnsForwardResult struct {
 }
 
 func (d *builtinDNS) forward(network string, pkt []byte, q dnsMessage) dnsForwardResult {
+	snap := d.currentUpstreams()
+	primary := snap.Upstream
+	fallbacks := snap.FallbackUpstreams
+
 	var key string
 	var generation uint64
 	if network == "udp" && len(pkt) == q.end && q.class == 1 && (q.qtype == dnsA || q.qtype == dnsAAAA) {
 		key = string(pkt[2:])
 		var cached []byte
-		cached, generation = d.cache.lookup(key, q)
+		var cachedUpstream, cachedReason string
+		cached, cachedUpstream, cachedReason, generation = d.cache.lookup(key, q)
 		if cached != nil {
 			if m, err := parseDNS(cached, true); err == nil {
+				if cachedUpstream == "" {
+					cachedUpstream = primary
+				}
+				if cachedReason == "" {
+					cachedReason = "Upstream"
+				}
 				return dnsForwardResult{
 					wire:     cached,
 					msg:      m,
-					upstream: d.cfg.Upstream,
-					reason:   "Upstream",
+					upstream: cachedUpstream,
+					reason:   cachedReason,
 					cached:   true,
 				}
 			}
 		}
 	}
 
-	if len(d.cfg.FallbackUpstreams) == 0 {
-		out, m, err := d.forwardTo(d.cfg.Upstream, network, pkt, q)
+	if len(fallbacks) == 0 {
+		out, m, err := d.forwardTo(primary, network, pkt, q)
 		if err != nil {
-			return dnsForwardResult{upstream: d.cfg.Upstream, reason: "UpstreamError", failed: true}
+			return dnsForwardResult{upstream: primary, reason: "UpstreamError", failed: true}
 		}
 		if key != "" {
-			d.cache.put(key, generation, q, m, out)
+			d.cache.put(key, generation, q, m, out, primary, "Upstream")
 		}
-		return dnsForwardResult{wire: out, msg: m, upstream: d.cfg.Upstream, reason: "Upstream"}
+		return dnsForwardResult{wire: out, msg: m, upstream: primary, reason: "Upstream"}
 	}
 
-	tryPrimary, isProbe := d.beginPrimaryAttempt()
+	tryPrimary, isProbe, breakerGen := d.beginPrimaryAttempt(true)
 	var lastFailWire []byte
 	var lastFailMsg dnsMessage
-	lastUpstream := d.cfg.Upstream
+	var lastFailUpstream string
+	lastUpstream := primary
 
 	if tryPrimary {
-		out, m, err := d.forwardTo(d.cfg.Upstream, network, pkt, q)
+		out, m, err := d.forwardTo(primary, network, pkt, q)
 		if err == nil && !isFailoverRCode(m.flags&15) {
-			d.recordPrimaryResult(true, isProbe)
+			d.recordPrimaryResult(true, true, isProbe, breakerGen)
 			if key != "" {
-				d.cache.put(key, generation, q, m, out)
+				d.cache.put(key, generation, q, m, out, primary, "Upstream")
 			}
-			return dnsForwardResult{wire: out, msg: m, upstream: d.cfg.Upstream, reason: "Upstream"}
+			return dnsForwardResult{wire: out, msg: m, upstream: primary, reason: "Upstream"}
 		}
-		d.recordPrimaryResult(false, isProbe)
-		lastUpstream = d.cfg.Upstream
+		d.recordPrimaryResult(true, false, isProbe, breakerGen)
+		lastUpstream = primary
 		if err == nil {
-			lastFailWire, lastFailMsg = out, m
+			lastFailWire, lastFailMsg, lastFailUpstream = out, m, primary
 		}
 	}
 
-	for _, fb := range d.cfg.FallbackUpstreams {
+	for _, fb := range fallbacks {
 		if d.ctx.Err() != nil {
 			break
 		}
 		out, m, err := d.forwardTo(fb, network, pkt, q)
 		if err == nil && !isFailoverRCode(m.flags&15) {
 			if key != "" {
-				d.cache.put(key, generation, q, m, out)
+				d.cache.put(key, generation, q, m, out, fb, "Fallback")
 			}
 			return dnsForwardResult{wire: out, msg: m, upstream: fb, reason: "Fallback"}
 		}
 		lastUpstream = fb
 		if err == nil {
-			lastFailWire, lastFailMsg = out, m
+			lastFailWire, lastFailMsg, lastFailUpstream = out, m, fb
 		}
 	}
 
 	if !tryPrimary && d.ctx.Err() == nil {
-		out, m, err := d.forwardTo(d.cfg.Upstream, network, pkt, q)
+		out, m, err := d.forwardTo(primary, network, pkt, q)
 		if err == nil && !isFailoverRCode(m.flags&15) {
-			d.recordPrimaryResult(true, false)
+			d.recordPrimaryResult(true, true, false, breakerGen)
 			if key != "" {
-				d.cache.put(key, generation, q, m, out)
+				d.cache.put(key, generation, q, m, out, primary, "Upstream")
 			}
-			return dnsForwardResult{wire: out, msg: m, upstream: d.cfg.Upstream, reason: "Upstream"}
+			return dnsForwardResult{wire: out, msg: m, upstream: primary, reason: "Upstream"}
 		}
-		d.recordPrimaryResult(false, false)
-		lastUpstream = d.cfg.Upstream
+		d.recordPrimaryResult(true, false, false, breakerGen)
+		lastUpstream = primary
 		if err == nil {
-			lastFailWire, lastFailMsg = out, m
+			lastFailWire, lastFailMsg, lastFailUpstream = out, m, primary
 		}
 	}
 
+	failUpstream := lastUpstream
+	if lastFailWire != nil {
+		failUpstream = lastFailUpstream
+	}
 	return dnsForwardResult{
 		wire:     lastFailWire,
 		msg:      lastFailMsg,
-		upstream: lastUpstream,
+		upstream: failUpstream,
 		reason:   "UpstreamError",
 		failed:   true,
 	}
@@ -430,6 +472,9 @@ func (d *builtinDNS) resolve(pkt []byte, client, network string) []byte {
 			if res.wire != nil {
 				out = res.wire
 				entry.RCode = dnsRCode(res.msg.flags & 15)
+				if entry.RCode == "REFUSED" {
+					entry.Status = "refused"
+				}
 			} else {
 				entry.RCode = "SERVFAIL"
 				out = q.reply(pkt, 2, nil)
@@ -444,6 +489,8 @@ func (d *builtinDNS) resolve(pkt []byte, client, network string) []byte {
 				entry.Status = "nxdomain"
 			case "SERVFAIL":
 				entry.Status = "servfail"
+			case "REFUSED":
+				entry.Status = "refused"
 			case "NOERROR":
 				if dnsBE.Uint16(out[6:]) == 0 {
 					entry.Status = "nodata"

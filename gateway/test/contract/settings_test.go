@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	wirefmt "encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -30,10 +32,16 @@ func localControl(t *testing.T, degraded *atomic.Bool) string {
 	path := filepath.Join(dir, "ctl")
 	ln, e := net.Listen("unix", path)
 	must(t, e)
+	var upMu sync.Mutex
+	curUpstream := "127.0.0.1:1053"
+	curFallbacks := []string{"223.5.5.5:53", "119.29.29.29:53"}
+	curSource := "env"
+	curDegraded := true
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// A close after a partial Unix socket write can otherwise race the
 		// response when the rendered config is larger than the send buffer.
-		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+		rawBody, err := io.ReadAll(r.Body)
+		if err != nil {
 			t.Errorf("reading %s payload: %v", r.URL.Path, err)
 			w.WriteHeader(400)
 			return
@@ -58,7 +66,70 @@ func localControl(t *testing.T, degraded *atomic.Bool) string {
 			}
 			fmt.Fprintf(w, `{"singbox":{"version":%q,"tags":["with_quic"]},"network_mode":"pbr_return","active_config":{"path":"/unit/config.json","overlay":{"mixed_port":7766}}}`, version)
 		case "/v1/dns/status":
-			fmt.Fprint(w, `{"enabled":true,"running":true,"listen":":53","upstream":"127.0.0.1:1053","fallback_upstreams":["223.5.5.5:53","119.29.29.29:53"],"primary_degraded":true,"unlisted":"hidden"}`)
+			upMu.Lock()
+			st := map[string]any{
+				"enabled":                true,
+				"running":                true,
+				"listen":                 ":53",
+				"upstream":               curUpstream,
+				"fallback_upstreams":     curFallbacks,
+				"upstreams_source":       curSource,
+				"max_fallback_upstreams": 5,
+				"primary_degraded":       curDegraded,
+				"unlisted":               "hidden",
+			}
+			upMu.Unlock()
+			_ = json.NewEncoder(w).Encode(st)
+		case "/v1/dns/upstreams":
+			if r.Method == http.MethodPut {
+				var req struct {
+					Upstream          string   `json:"upstream"`
+					FallbackUpstreams []string `json:"fallback_upstreams"`
+				}
+				if err := json.Unmarshal(rawBody, &req); err != nil || strings.Contains(req.Upstream, "://") || req.Upstream == "" {
+					w.WriteHeader(400)
+					fmt.Fprint(w, `{"ok":false,"error":"invalid DNS upstream"}`)
+					return
+				}
+				if len(req.FallbackUpstreams) > 5 {
+					w.WriteHeader(400)
+					fmt.Fprint(w, `{"ok":false,"error":"too many fallback upstreams: maximum is 5"}`)
+					return
+				}
+				fbs := req.FallbackUpstreams
+				if fbs == nil {
+					fbs = []string{}
+				}
+				upMu.Lock()
+				curUpstream = req.Upstream
+				curFallbacks = append([]string(nil), fbs...)
+				curSource = "file"
+				curDegraded = false
+				upMu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":                 true,
+					"upstream":           curUpstream,
+					"fallback_upstreams": curFallbacks,
+					"upstreams_source":   "file",
+				})
+				return
+			}
+			if r.Method == http.MethodDelete {
+				upMu.Lock()
+				curUpstream = "127.0.0.1:1053"
+				curFallbacks = []string{"223.5.5.5:53", "119.29.29.29:53"}
+				curSource = "env"
+				curDegraded = false
+				upMu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":                 true,
+					"upstream":           curUpstream,
+					"fallback_upstreams": curFallbacks,
+					"upstreams_source":   "env",
+				})
+				return
+			}
+			w.WriteHeader(405)
 		case "/v1/dns/rewrites":
 			fmt.Fprint(w, `{"ok":true,"items":[{"domain":"unit.example","answer":"203.0.113.4"}]}`)
 		case "/v1/dns/querylog":
@@ -244,12 +315,35 @@ func TestCT06SettingsDNS(t *testing.T) {
 		check(t, dnsStatus, "reachable", true)
 		if provider == "builtin" {
 			check(t, dnsStatus, "primary_degraded", true)
+			check(t, dnsStatus, "upstreams_source", "env")
+			check(t, dnsStatus, "max_fallback_upstreams", 5)
 			if fbs, ok := dnsStatus["fallback_dns"].([]any); !ok || len(fbs) != 2 || fbs[0] != "223.5.5.5:53" || fbs[1] != "119.29.29.29:53" {
 				t.Fatalf("builtin /api/dns/status fallback_dns mismatch: %#v", dnsStatus["fallback_dns"])
 			}
-			if fbs, ok := dnsStatus["fallback_upstreams"].([]any); !ok || len(fbs) != 2 || fbs[0] != "223.5.5.5:53" {
+			if fbs, ok := dnsStatus["fallback_upstreams"].([]any); !ok || len(fbs) != 2 || fbs[0] != "223.5.5.5:53" || fbs[1] != "119.29.29.29:53" {
 				t.Fatalf("builtin /api/dns/status fallback_upstreams mismatch: %#v", dnsStatus["fallback_upstreams"])
 			}
+			// Builtin DNS upstreams online edit validation & hot update + reset
+			s.expect(t, 400, "PUT", "/api/dns/upstreams", `{"upstream":"","fallback_upstreams":[]}`)
+			s.expect(t, 400, "PUT", "/api/dns/upstreams", `{"upstream":"http://1.1.1.1","fallback_upstreams":[]}`)
+			s.expect(t, 400, "PUT", "/api/dns/upstreams", `{"upstream":"127.0.0.1:1053","fallback_upstreams":["1.1.1.1","2.2.2.2","3.3.3.3","4.4.4.4","5.5.5.5","6.6.6.6"]}`)
+			s.expect(t, 422, "PUT", "/api/dns/upstreams", `{"upstream":"127.0.0.1:1053","fallback_upstreams":"not-an-array"}`)
+			saved := put("dns/upstreams", object{"upstream": "10.0.0.22:53", "fallback_upstreams": []string{"1.1.1.1:53"}})
+			check(t, saved, "ok", true)
+			check(t, saved, "upstream", "10.0.0.22:53")
+			check(t, saved, "upstreams_source", "file")
+			afterStatus := get("dns/status")
+			check(t, afterStatus, "upstream", "10.0.0.22:53")
+			check(t, afterStatus, "upstreams_source", "file")
+			check(t, afterStatus, "primary_degraded", false)
+			afterCfg := get("dns/config")["builtin_status"].(object)
+			check(t, afterCfg, "upstream", "10.0.0.22:53")
+			check(t, afterCfg, "upstreams_source", "file")
+			reset := req("DELETE", "dns/upstreams", nil)
+			check(t, reset, "ok", true)
+			check(t, reset, "upstream", "127.0.0.1:1053")
+			check(t, reset, "upstreams_source", "env")
+			check(t, get("dns/status"), "upstreams_source", "env")
 		}
 		check(t, get("dns/querylog?limit=2")["items"].([]any)[0].(object), "domain", "unit.example")
 		check(t, get("dns/rewrites"), "configured", true)
@@ -262,6 +356,8 @@ func TestCT06SettingsDNS(t *testing.T) {
 			s.expect(t, 400, "POST", "/api/dns/protection", `{"enabled":false}`)
 		} else {
 			check(t, post("dns/protection", object{"enabled": true}), "enabled", true)
+			s.expect(t, 400, "PUT", "/api/dns/upstreams", `{"upstream":"127.0.0.1:1053","fallback_upstreams":[]}`)
+			s.expect(t, 400, "DELETE", "/api/dns/upstreams", "")
 		}
 	}
 	check(t, put("settings/unifi", object{"url": base, "api_key": password}), "configured", true)
