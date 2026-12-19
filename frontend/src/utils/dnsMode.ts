@@ -407,7 +407,16 @@ export function parseFallbackUpstreamsInput(raw: string): string[] {
   return out;
 }
 
-function canonicalUpstreamKey(raw: string): string {
+function normalizeUpstreamHost(host: string): string {
+  // Align with backend strings.TrimSuffix(strings.ToLower(host), ".") for domain hosts,
+  // without altering IPv4/numeric-dotted addresses (e.g. 1.1.1.1 or malformed 1.1.1.1.).
+  if (host.endsWith(".") && !/^[0-9.]+$/.test(host)) {
+    return host.slice(0, -1);
+  }
+  return host;
+}
+
+export function canonicalUpstreamKey(raw: string): string {
   const s = raw.trim().toLowerCase();
   if (!s) return "";
   if (s.startsWith("[")) {
@@ -417,7 +426,12 @@ function canonicalUpstreamKey(raw: string): string {
   if (firstColon !== -1 && s.indexOf(":", firstColon + 1) !== -1) {
     return `[${s}]:53`;
   }
-  return firstColon === -1 ? `${s}:53` : s;
+  if (firstColon === -1) {
+    return `${normalizeUpstreamHost(s)}:53`;
+  }
+  const host = normalizeUpstreamHost(s.slice(0, firstColon));
+  const port = s.slice(firstColon + 1);
+  return `${host}:${port}`;
 }
 
 export function validateBuiltinUpstreamsDraft(

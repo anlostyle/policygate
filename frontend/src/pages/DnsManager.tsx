@@ -165,6 +165,7 @@ export function DnsManager({
   const [upstreamsError, setUpstreamsError] = useState("");
   const [savingUpstreams, setSavingUpstreams] = useState(false);
   const [resettingUpstreams, setResettingUpstreams] = useState(false);
+  const [confirmResetUpstreams, setConfirmResetUpstreams] = useState(false);
 
   // Policy hit simulation modal ("查命中")
   const [simModalOpen, setSimModalOpen] = useState(false);
@@ -628,11 +629,19 @@ export function DnsManager({
     setUpstreamsPrimary(builtinSummary.upstream);
     setUpstreamsFallbackText(builtinSummary.fallbackUpstreams.join("\n"));
     setUpstreamsError("");
+    setConfirmResetUpstreams(false);
     setUpstreamsModalOpen(true);
+  };
+
+  const closeUpstreamsModal = () => {
+    if (savingUpstreams || resettingUpstreams) return;
+    setUpstreamsModalOpen(false);
+    setConfirmResetUpstreams(false);
   };
 
   const handleSaveUpstreams = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingUpstreams || resettingUpstreams || confirmResetUpstreams) return;
     const check = validateBuiltinUpstreamsDraft(
       upstreamsPrimary,
       upstreamsFallbackText,
@@ -648,6 +657,7 @@ export function DnsManager({
       const res = await api.updateBuiltinDnsUpstreams(check.payload);
       if (mountedRef.current) {
         setUpstreamsModalOpen(false);
+        setConfirmResetUpstreams(false);
         flash("ok", res.message || "已保存内置 DNS 上游配置并即时生效");
       }
       await Promise.all([fetchStatus(), fetchConfig()]);
@@ -663,12 +673,14 @@ export function DnsManager({
   };
 
   const handleResetUpstreams = async () => {
+    if (savingUpstreams || resettingUpstreams) return;
     setUpstreamsError("");
     setResettingUpstreams(true);
     try {
       const res = await api.resetBuiltinDnsUpstreams();
       if (mountedRef.current) {
         setUpstreamsModalOpen(false);
+        setConfirmResetUpstreams(false);
         flash("ok", res.message || "已恢复内置 DNS 环境变量默认上游");
       }
       await Promise.all([fetchStatus(), fetchConfig()]);
@@ -2457,11 +2469,7 @@ export function DnsManager({
       {/* Builtin DNS Upstreams Editor Modal */}
       <Modal
         open={upstreamsModalOpen}
-        onClose={() => {
-          if (!savingUpstreams && !resettingUpstreams) {
-            setUpstreamsModalOpen(false);
-          }
-        }}
+        onClose={closeUpstreamsModal}
         title="编辑内置 DNS 上游"
       >
         <form onSubmit={(e) => void handleSaveUpstreams(e)} className="space-y-4 text-xs">
@@ -2502,12 +2510,17 @@ export function DnsManager({
                 setUpstreamsPrimary(e.target.value);
                 if (upstreamsError) setUpstreamsError("");
               }}
-              disabled={savingUpstreams || resettingUpstreams}
+              disabled={savingUpstreams || resettingUpstreams || confirmResetUpstreams}
               required
             />
-            <p className="mt-1 mb-0 text-[11px]" style={{ color: "var(--text-muted)" }}>
+            <p className="mt-1 mb-0 text-[11px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
               支持 IPv4、IPv6（如 <code className="mono">[::1]:53</code>）或域名；省略端口默认使用{" "}
               <code className="mono">:53</code>。
+            </p>
+            <p className="mt-1 mb-0 text-[11px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
+              主上游默认应指向同机 <code className="mono">sing-box</code>（如{" "}
+              <code className="mono">127.0.0.1:1053</code>）；切勿指向内置 DNS 自身监听地址与端口（如省略端口默认{" "}
+              <code className="mono">:53</code> 的 <code className="mono">127.0.0.1</code>），避免形成解析环路。
             </p>
           </div>
 
@@ -2524,7 +2537,7 @@ export function DnsManager({
                 setUpstreamsFallbackText(e.target.value);
                 if (upstreamsError) setUpstreamsError("");
               }}
-              disabled={savingUpstreams || resettingUpstreams}
+              disabled={savingUpstreams || resettingUpstreams || confirmResetUpstreams}
             />
             <p className="mt-1 mb-0 text-[11px]" style={{ color: "var(--text-muted)" }}>
               每行一个或用逗号分隔，按顺序故障转移；留空表示关闭备用上游。
@@ -2552,40 +2565,76 @@ export function DnsManager({
             </div>
           )}
 
-          <div
-            className="flex flex-wrap items-center justify-between gap-2 pt-2"
-            style={{ borderTop: "1px solid var(--grid)" }}
-          >
-            <div>
-              {builtinSummary.upstreamsSource === "file" && (
+          {confirmResetUpstreams ? (
+            <div
+              className="rounded-lg p-3 space-y-2.5"
+              style={{
+                background: "var(--critical-soft)",
+                border: "1px solid var(--critical)",
+                color: "var(--critical-ink)",
+              }}
+            >
+              <div className="font-medium leading-relaxed">
+                确认恢复为环境变量默认上游？将删除 WebUI 持久化配置并恢复环境变量默认值，同时清空 DNS 缓存并重置主上游熔断状态。
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  className="pp-btn"
+                  disabled={resettingUpstreams}
+                  onClick={() => setConfirmResetUpstreams(false)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="pp-btn pp-btn-danger"
+                  disabled={savingUpstreams || resettingUpstreams}
+                  onClick={() => void handleResetUpstreams()}
+                >
+                  {resettingUpstreams ? "恢复中..." : "确认恢复默认"}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 pt-2"
+              style={{ borderTop: "1px solid var(--grid)" }}
+            >
+              <div>
+                {builtinSummary.upstreamsSource === "file" && (
+                  <button
+                    type="button"
+                    className="pp-btn"
+                    disabled={savingUpstreams || resettingUpstreams}
+                    onClick={() => {
+                      setUpstreamsError("");
+                      setConfirmResetUpstreams(true);
+                    }}
+                  >
+                    恢复环境变量默认
+                  </button>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
                 <button
                   type="button"
                   className="pp-btn"
                   disabled={savingUpstreams || resettingUpstreams}
-                  onClick={() => void handleResetUpstreams()}
+                  onClick={closeUpstreamsModal}
                 >
-                  {resettingUpstreams ? "恢复中..." : "恢复环境变量默认"}
+                  取消
                 </button>
-              )}
+                <button
+                  type="submit"
+                  className="pp-btn pp-btn-primary"
+                  disabled={savingUpstreams || resettingUpstreams || !upstreamsPrimary.trim()}
+                >
+                  {savingUpstreams ? "保存中..." : "保存并生效"}
+                </button>
+              </div>
             </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                className="pp-btn"
-                disabled={savingUpstreams || resettingUpstreams}
-                onClick={() => setUpstreamsModalOpen(false)}
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                className="pp-btn pp-btn-primary"
-                disabled={savingUpstreams || resettingUpstreams || !upstreamsPrimary.trim()}
-              >
-                {savingUpstreams ? "保存中..." : "保存并生效"}
-              </button>
-            </div>
-          </div>
+          )}
         </form>
       </Modal>
     </div>

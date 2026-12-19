@@ -9,6 +9,7 @@ import {
   buildDnsConfigSavePayload,
   canSaveDnsConfig,
   canSubmitDnsProtection,
+  canonicalUpstreamKey,
   effectiveProviderLabel,
   formatLatencyMs,
   getBuiltinStatusSummary,
@@ -729,4 +730,72 @@ test("parseFallbackUpstreamsInput and validateBuiltinUpstreamsDraft normalize an
   );
   assert.equal(fivePlusPrimaryDup.ok, true);
   assert.equal(fivePlusPrimaryDup.payload?.fallback_upstreams.length, 5);
+});
+
+test("canonicalUpstreamKey and validateBuiltinUpstreamsDraft strip trailing dot on domain hosts like backend", () => {
+  // Direct canonical key checks: domain trailing dot stripped (case-insensitive), IPv4/IPv6 preserved
+  assert.equal(canonicalUpstreamKey("dns.example."), "dns.example:53");
+  assert.equal(canonicalUpstreamKey("dns.example"), "dns.example:53");
+  assert.equal(canonicalUpstreamKey("dns.example.:53"), "dns.example:53");
+  assert.equal(canonicalUpstreamKey("DNS.Example.:5353"), "dns.example:5353");
+  assert.equal(canonicalUpstreamKey("dns.example:5353"), "dns.example:5353");
+  assert.equal(canonicalUpstreamKey("1.1.1.1"), "1.1.1.1:53");
+  assert.equal(canonicalUpstreamKey("1.1.1.1:53"), "1.1.1.1:53");
+  assert.equal(canonicalUpstreamKey("1.1.1.1."), "1.1.1.1.:53");
+  assert.equal(canonicalUpstreamKey("::1"), "[::1]:53");
+  assert.equal(canonicalUpstreamKey("[::1]"), "[::1]:53");
+  assert.equal(canonicalUpstreamKey("[::1]:5353"), "[::1]:5353");
+
+  // 1. dns.example. and dns.example (with/without port, mixed case) deduplicate to 1 entry per port
+  const dupDomains = validateBuiltinUpstreamsDraft(
+    "127.0.0.1:1053",
+    "dns.example.\ndns.example\ndns.example.:53\nDNS.Example:53\nDNS.Example.:5353\ndns.example:5353"
+  );
+  assert.equal(dupDomains.ok, true);
+  assert.deepEqual(dupDomains.payload, {
+    upstream: "127.0.0.1:1053",
+    fallback_upstreams: ["dns.example.", "DNS.Example.:5353"],
+  });
+
+  // 2. Fallback dns.example. matching primary dns.example:53 (and vice versa) is skipped
+  const matchesPrimaryWithPort = validateBuiltinUpstreamsDraft(
+    "dns.example:53",
+    "dns.example.\nDNS.Example.:53\n223.5.5.5"
+  );
+  assert.equal(matchesPrimaryWithPort.ok, true);
+  assert.deepEqual(matchesPrimaryWithPort.payload, {
+    upstream: "dns.example:53",
+    fallback_upstreams: ["223.5.5.5"],
+  });
+
+  const matchesPrimaryBare = validateBuiltinUpstreamsDraft(
+    "dns.example",
+    "dns.example.\ndns.example.:53\n1.1.1.1"
+  );
+  assert.equal(matchesPrimaryBare.ok, true);
+  assert.deepEqual(matchesPrimaryBare.payload, {
+    upstream: "dns.example",
+    fallback_upstreams: ["1.1.1.1"],
+  });
+
+  // 3. 5 unique fallbacks + 1 trailing-dot duplicate (6 lines total) passes without exceeding limit of 5
+  const fiveUniquePlusTrailingDotDup = validateBuiltinUpstreamsDraft(
+    "127.0.0.1:1053",
+    "dns1.example\ndns2.example\ndns3.example\ndns4.example\ndns5.example\ndns1.example."
+  );
+  assert.equal(fiveUniquePlusTrailingDotDup.ok, true);
+  assert.deepEqual(fiveUniquePlusTrailingDotDup.payload?.fallback_upstreams, [
+    "dns1.example",
+    "dns2.example",
+    "dns3.example",
+    "dns4.example",
+    "dns5.example",
+  ]);
+
+  const fiveUniquePlusPrimaryTrailingDotDup = validateBuiltinUpstreamsDraft(
+    "dns.example",
+    "dns.example.\ndns1.example\ndns2.example\ndns3.example\ndns4.example\ndns5.example"
+  );
+  assert.equal(fiveUniquePlusPrimaryTrailingDotDup.ok, true);
+  assert.equal(fiveUniquePlusPrimaryTrailingDotDup.payload?.fallback_upstreams.length, 5);
 });
