@@ -86,22 +86,71 @@ func localControl(t *testing.T, degraded *atomic.Bool) string {
 					Upstream          string   `json:"upstream"`
 					FallbackUpstreams []string `json:"fallback_upstreams"`
 				}
-				if err := json.Unmarshal(rawBody, &req); err != nil || strings.Contains(req.Upstream, "://") || req.Upstream == "" {
+				if err := json.Unmarshal(rawBody, &req); err != nil {
 					w.WriteHeader(400)
 					fmt.Fprint(w, `{"ok":false,"error":"invalid DNS upstream"}`)
 					return
 				}
-				if len(req.FallbackUpstreams) > 5 {
+				normalizeUpstream := func(raw string) (string, string) {
+					s := strings.TrimSpace(raw)
+					if s == "" {
+						return "", "DNS upstream cannot be empty"
+					}
+					if strings.Contains(s, "://") || strings.Contains(s, "/") {
+						return "", fmt.Sprintf("invalid DNS upstream %q: scheme or path is not allowed", raw)
+					}
+					host, port, err := net.SplitHostPort(s)
+					if err != nil {
+						if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+							host, port = s[1:len(s)-1], "53"
+						} else if ip := net.ParseIP(s); ip != nil {
+							host, port = ip.String(), "53"
+						} else if !strings.Contains(s, ":") {
+							host, port = strings.TrimSuffix(strings.ToLower(s), "."), "53"
+						} else {
+							return "", fmt.Sprintf("invalid DNS upstream %q", raw)
+						}
+					} else {
+						if ip := net.ParseIP(host); ip != nil {
+							host = ip.String()
+						} else {
+							host = strings.TrimSuffix(strings.ToLower(host), ".")
+						}
+					}
+					canon := net.JoinHostPort(host, port)
+					if port == "53" && (host == "localhost" || host == "127.0.0.1" || host == "::1") {
+						return "", fmt.Sprintf("invalid DNS upstream %q: points to built-in DNS listen address (self-loop)", canon)
+					}
+					return canon, ""
+				}
+				primary, errMsg := normalizeUpstream(req.Upstream)
+				if errMsg != "" {
+					w.WriteHeader(400)
+					_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": errMsg})
+					return
+				}
+				seen := map[string]struct{}{primary: {}}
+				fbs := make([]string, 0, len(req.FallbackUpstreams))
+				for _, raw := range req.FallbackUpstreams {
+					addr, fbErr := normalizeUpstream(raw)
+					if fbErr != "" {
+						w.WriteHeader(400)
+						_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": fbErr})
+						return
+					}
+					if _, dup := seen[addr]; dup {
+						continue
+					}
+					seen[addr] = struct{}{}
+					fbs = append(fbs, addr)
+				}
+				if len(fbs) > 5 {
 					w.WriteHeader(400)
 					fmt.Fprint(w, `{"ok":false,"error":"too many fallback upstreams: maximum is 5"}`)
 					return
 				}
-				fbs := req.FallbackUpstreams
-				if fbs == nil {
-					fbs = []string{}
-				}
 				upMu.Lock()
-				curUpstream = req.Upstream
+				curUpstream = primary
 				curFallbacks = append([]string(nil), fbs...)
 				curSource = "file"
 				curDegraded = false
@@ -325,9 +374,29 @@ func TestCT06SettingsDNS(t *testing.T) {
 			}
 			// Builtin DNS upstreams online edit validation & hot update + reset
 			s.expect(t, 400, "PUT", "/api/dns/upstreams", `{"upstream":"","fallback_upstreams":[]}`)
-			s.expect(t, 400, "PUT", "/api/dns/upstreams", `{"upstream":"http://1.1.1.1","fallback_upstreams":[]}`)
-			s.expect(t, 400, "PUT", "/api/dns/upstreams", `{"upstream":"127.0.0.1:1053","fallback_upstreams":["1.1.1.1","2.2.2.2","3.3.3.3","4.4.4.4","5.5.5.5","6.6.6.6"]}`)
+			schemeRes := s.expect(t, 400, "PUT", "/api/dns/upstreams", `{"upstream":"http://1.1.1.1","fallback_upstreams":[]}`)
+			if detail, _ := schemeRes.json(t)["detail"].(string); detail != "上游地址不能包含协议前缀或路径" || strings.Contains(detail, "http://") {
+				t.Fatalf("unexpected scheme error detail: %q", detail)
+			}
+			loopRes := s.expect(t, 400, "PUT", "/api/dns/upstreams", `{"upstream":"127.0.0.1","fallback_upstreams":[]}`)
+			if detail, _ := loopRes.json(t)["detail"].(string); detail != "上游地址不能指向内置 DNS 自身监听端口，请避免形成解析环路" || strings.Contains(detail, "self-loop") {
+				t.Fatalf("unexpected self-loop error detail: %q", detail)
+			}
+			tooManyRes := s.expect(t, 400, "PUT", "/api/dns/upstreams", `{"upstream":"127.0.0.1:1053","fallback_upstreams":["1.1.1.1","2.2.2.2","3.3.3.3","4.4.4.4","5.5.5.5","6.6.6.6"]}`)
+			if detail, _ := tooManyRes.json(t)["detail"].(string); detail != "备用上游数量超出上限" || strings.Contains(detail, "5") {
+				t.Fatalf("unexpected too-many error detail: %q", detail)
+			}
 			s.expect(t, 422, "PUT", "/api/dns/upstreams", `{"upstream":"127.0.0.1:1053","fallback_upstreams":"not-an-array"}`)
+			// Duplicates and primary-matching fallbacks are deduplicated after canonicalization before enforcing limit.
+			deduped := put("dns/upstreams", object{
+				"upstream":           "10.0.0.22",
+				"fallback_upstreams": []string{"10.0.0.22:53", "1.1.1.1", "1.1.1.1:53", "2.2.2.2", "3.3.3.3", "4.4.4.4", "5.5.5.5"},
+			})
+			check(t, deduped, "ok", true)
+			check(t, deduped, "upstream", "10.0.0.22:53")
+			if fbs, ok := deduped["fallback_upstreams"].([]any); !ok || len(fbs) != 5 {
+				t.Fatalf("expected 5 deduplicated fallback_upstreams, got %#v", deduped["fallback_upstreams"])
+			}
 			saved := put("dns/upstreams", object{"upstream": "10.0.0.22:53", "fallback_upstreams": []string{"1.1.1.1:53"}})
 			check(t, saved, "ok", true)
 			check(t, saved, "upstream", "10.0.0.22:53")

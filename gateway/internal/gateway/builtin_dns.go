@@ -396,7 +396,11 @@ func (d *builtinDNS) forward(network string, pkt []byte, q dnsMessage) dnsForwar
 			}
 			return dnsForwardResult{wire: out, msg: m, upstream: primary, reason: "Upstream"}
 		}
-		d.recordPrimaryResult(true, false, isProbe, breakerGen)
+		// Only transport/wire errors penalize the circuit breaker. A valid DNS reply
+		// with SERVFAIL/REFUSED proves primary is reachable over the transport layer,
+		// so release any half-open probe lock without accumulating failure count while
+		// still failing over this single query to fallback upstreams.
+		d.recordPrimaryResult(true, err == nil, isProbe, breakerGen)
 		lastUpstream = primary
 		if err == nil {
 			lastFailWire, lastFailMsg, lastFailUpstream = out, m, primary
@@ -409,9 +413,8 @@ func (d *builtinDNS) forward(network string, pkt []byte, q dnsMessage) dnsForwar
 		}
 		out, m, err := d.forwardTo(fb, network, pkt, q)
 		if err == nil && !isFailoverRCode(m.flags&15) {
-			if key != "" {
-				d.cache.put(key, generation, q, m, out, fb, "Fallback")
-			}
+			// Do not write fallback answers into the built-in cache so public DNS
+			// responses with long TTLs never pollute split-DNS caching once primary recovers.
 			return dnsForwardResult{wire: out, msg: m, upstream: fb, reason: "Fallback"}
 		}
 		lastUpstream = fb
@@ -429,7 +432,7 @@ func (d *builtinDNS) forward(network string, pkt []byte, q dnsMessage) dnsForwar
 			}
 			return dnsForwardResult{wire: out, msg: m, upstream: primary, reason: "Upstream"}
 		}
-		d.recordPrimaryResult(true, false, false, breakerGen)
+		d.recordPrimaryResult(true, err == nil, false, breakerGen)
 		lastUpstream = primary
 		if err == nil {
 			lastFailWire, lastFailMsg, lastFailUpstream = out, m, primary

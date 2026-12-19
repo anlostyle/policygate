@@ -478,14 +478,34 @@ func (m *Manager) handle(r *http.Request, b api.M) (api.M, *api.Failure) {
 
 func formatUpstreamInvalidError(msg string) string {
 	lower := strings.ToLower(strings.TrimSpace(msg))
-	if lower == "" {
+	switch {
+	case lower == "":
 		return "内置 DNS 上游参数无效"
-	}
-	if strings.Contains(lower, "too many fallback upstreams") {
-		return "备用上游数量超出上限（最多支持 5 个）"
-	}
-	if strings.Contains(lower, "cannot be empty") {
+	case strings.Contains(lower, "too many fallback upstreams"):
+		return "备用上游数量超出上限"
+	case strings.Contains(lower, "cannot be empty"):
 		return "主上游 DNS 不能为空"
+	case strings.Contains(lower, "self-loop"):
+		return "上游地址不能指向内置 DNS 自身监听端口，请避免形成解析环路"
+	case strings.Contains(lower, "unspecified ip"):
+		return "上游地址不能使用未指定 IP 地址"
+	case strings.Contains(lower, "multicast ip"):
+		return "上游地址不能使用组播 IP 地址"
+	case strings.Contains(lower, "broadcast ip"):
+		return "上游地址不能使用广播 IP 地址"
+	case strings.Contains(lower, "ip zone"):
+		return "上游地址不能包含 IPv6 作用域标识"
+	case strings.Contains(lower, "scheme or path"):
+		return "上游地址不能包含协议前缀或路径"
+	case strings.Contains(lower, "whitespace or control character"):
+		return "上游地址不能包含空白或控制字符"
+	case strings.Contains(lower, "brackets require an ipv6"):
+		return "上游地址方括号格式仅支持 IPv6 地址"
+	case strings.Contains(lower, "invalid dns upstream port"):
+		return "上游地址端口无效（端口范围需为 1-65535）"
+	case strings.Contains(lower, "invalid dns upstream host"):
+		return "上游地址主机名或 IP 无效"
+	default:
+		return "内置 DNS 上游地址无效"
 	}
-	return "内置 DNS 上游地址无效：" + msg
 }
