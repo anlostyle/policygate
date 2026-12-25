@@ -263,7 +263,7 @@ func TestDataplaneTProxyDirectLoopGuard(t *testing.T) {
 	})
 
 	t.Run("invalid tproxy port fails closed", func(t *testing.T) {
-		for _, bad := range []string{"0", "65536", "07895", "abc", "7895; drop"} {
+		for _, bad := range []string{"0", "65536", "100000", "99999999999999999999", "07895", "abc", "7895; drop"} {
 			out, err := runDataplaneRaw(t, "apply",
 				"GATEWAY_NETWORK_MODE=side_router",
 				"GATEWAY_PROXY_ENGINE=tproxy",

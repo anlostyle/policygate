@@ -373,7 +373,7 @@ validate_inputs() {
 
   if [ "$ENGINE" = "tproxy" ]; then
     case "$TPROXY_PORT" in
-      ""|0*|*[!0-9]*)
+      ""|0*|*[!0-9]*|??????*)
         log_err "invalid GATEWAY_TPROXY_PORT='${TPROXY_PORT}'"
         exit 1
         ;;
