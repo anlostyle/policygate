@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -83,6 +84,10 @@ func TestParseCLIArgs(t *testing.T) {
 		{name: "mutually exclusive flags reversed", args: []string{"--healthcheck", "--version"}, wantErrSub: `-version and -healthcheck cannot be used together`},
 		{name: "unknown flag", args: []string{"--unknown"}, wantErrSub: `flag provided but not defined: -unknown`},
 		{name: "explicit false flag with unknown positional", args: []string{"-version=false", "status"}, wantErrSub: `unknown command "status"`},
+		{name: "help with unknown positional", args: []string{"-h", "status"}, wantErrSub: `unexpected arguments with -help`},
+		{name: "help with unknown flag", args: []string{"-h", "--unknown"}, wantErrSub: `unexpected arguments with -help`},
+		{name: "long help with extra arg", args: []string{"--help", "extra"}, wantErrSub: `unexpected arguments with -help`},
+		{name: "version combined with help", args: []string{"-version", "-h"}, wantErrSub: `-help cannot be combined with other action flags`},
 	}
 
 	for _, tc := range invalidCases {
@@ -141,7 +146,8 @@ func TestRunContextHealthcheck(t *testing.T) {
 	hookScript := filepath.Join(dir, "dataplane.sh")
 	writeTestFile(t, hookScript, fmt.Sprintf("#!/bin/sh\necho \"$1\" >> %q\n", hookLog), 0755)
 
-	statusCode := http.StatusOK
+	var statusCode atomic.Int32
+	statusCode.Store(http.StatusOK)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/readyz" {
 			http.NotFound(w, r)
@@ -151,7 +157,7 @@ func TestRunContextHealthcheck(t *testing.T) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		w.WriteHeader(statusCode)
+		w.WriteHeader(int(statusCode.Load()))
 	}))
 	defer srv.Close()
 
@@ -171,7 +177,7 @@ func TestRunContextHealthcheck(t *testing.T) {
 		}
 	}
 
-	statusCode = http.StatusServiceUnavailable
+	statusCode.Store(http.StatusServiceUnavailable)
 	for _, args := range [][]string{{"-healthcheck"}, {"--healthcheck"}, {"healthcheck"}} {
 		var stdout, stderr bytes.Buffer
 		if code := runContext(context.Background(), args, &stdout, &stderr); code != 1 {

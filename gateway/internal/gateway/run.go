@@ -53,6 +53,16 @@ func parseCLIArgs(args []string, stderr io.Writer) (cliMode, error) {
 	runHealthcheck := flags.Bool("healthcheck", false, "probe local /v1/readyz over UDS or HTTP and exit 0/1")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			if *showVersion || *runHealthcheck {
+				err := errors.New("gateway-ctl: -help cannot be combined with other action flags")
+				fmt.Fprintln(stderr, err)
+				return 0, err
+			}
+			if extra := flags.Args(); len(extra) > 0 {
+				err := fmt.Errorf("gateway-ctl: unexpected arguments with -help: %s", quoteArgs(extra))
+				fmt.Fprintln(stderr, err)
+				return 0, err
+			}
 			return cliModeHelp, nil
 		}
 		return 0, err
