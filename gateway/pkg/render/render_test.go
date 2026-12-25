@@ -253,7 +253,7 @@ func TestSingboxBlockQUICRulesAndOrder(t *testing.T) {
 				"settings":{"block_quic":` + flag + `,"bittorrent_direct":true},
 				"route":{"rules":[{"domain":"override.example.test","outbound":"🎯 全球直连"}]},
 				"client_routes":[{"match":{"source_ip_cidr":["192.0.2.0/24"]},"to":"test-proxy"}],
-				"rules":[{"type":"inline","tag":"ai","domain_suffix":["claude.ai"],"outbound":"test-proxy"}]
+				"rules":[{"type":"inline","tag":"ai","domain_suffix":["app.example.test"],"outbound":"test-proxy"}]
 			}
 		}`
 		raw, err := Render([]byte(request))
