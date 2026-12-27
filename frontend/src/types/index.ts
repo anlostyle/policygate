@@ -1420,10 +1420,42 @@ export interface ConnectionEnrichmentItem {
   device_name: string;
   device_source: string;
   device_icon_url?: string;
+  container_icon_url?: string;
   container_host: string;
   container_name: string;
   container_mode: string;
   display_label: string;
+}
+
+export type DeviceIconCatalogSource = "all" | "app" | "ui" | "unifi";
+
+export interface DeviceIconCatalogItem {
+  source: "app" | "ui" | "unifi";
+  id: string;
+  name: string;
+  subtitle?: string;
+  icon_url: string;
+}
+
+export interface DeviceIconCatalogResponse {
+  items: DeviceIconCatalogItem[];
+  total_matched: number;
+  sources: {
+    app: { count: number; ready: boolean };
+    ui: { count: number; ready: boolean };
+    unifi: { count: number; ready: boolean; available: boolean };
+  };
+}
+
+export interface DeviceIconOverrideTarget {
+  kind: "device" | "container";
+  ip?: string;
+  container_host?: string;
+  container_name?: string;
+}
+
+export interface DeviceIconOverrideRequest extends DeviceIconOverrideTarget {
+  icon_url: string;
 }
 
 export interface EnrichConnectionsResponse {
