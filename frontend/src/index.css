@@ -1446,14 +1446,18 @@ samp {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  border-radius: 7px;
-  overflow: hidden;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  overflow: visible;
   vertical-align: middle;
 }
 
 .pg-device-icon-framed {
   background: var(--device-icon-bg);
   border: 1px solid var(--device-icon-border);
+  border-radius: 7px;
+  overflow: hidden;
 }
 
 .pg-device-icon img {
@@ -1462,4 +1466,9 @@ samp {
   height: 100%;
   object-fit: contain;
   user-select: none;
+  filter: drop-shadow(0 1px 1.5px rgba(15, 23, 42, 0.12));
+}
+
+:root[data-theme="dark"] .pg-device-icon img {
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.38)) drop-shadow(0 0 1px rgba(255, 255, 255, 0.14));
 }

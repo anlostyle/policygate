@@ -7,6 +7,7 @@ export interface DeviceIconProps {
   fallback?: ReactNode;
   className?: string;
   framed?: boolean;
+  onError?: () => void;
 }
 
 export function isSafeDeviceIconUrl(url?: string | null): boolean {
@@ -21,7 +22,8 @@ export function DeviceIcon({
   size = 24,
   fallback = null,
   className = "",
-  framed = true,
+  framed = false,
+  onError,
 }: DeviceIconProps) {
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
   const normalized = iconUrl?.trim() || "";
@@ -47,7 +49,10 @@ export function DeviceIcon({
         loading="lazy"
         decoding="async"
         draggable={false}
-        onError={() => setFailedUrl(normalized)}
+        onError={() => {
+          setFailedUrl(normalized);
+          onError?.();
+        }}
       />
     </span>
   );

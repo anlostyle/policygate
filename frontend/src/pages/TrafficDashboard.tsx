@@ -874,7 +874,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
               <DeviceIcon
                 iconUrl={kpis?.top_client?.device_icon_url}
                 alt={kpis?.top_client?.display_name || ""}
-                size={24}
+                size={26}
               />
             )}
             <div className="text-[15px] font-semibold truncate" title={kpis?.top_client?.display_name || "-"}>

@@ -462,7 +462,7 @@ export function ConnectionInspectorDrawer({
                     className="inline-flex items-center gap-1.5 font-semibold text-xs break-all"
                     style={{ color: "var(--text-primary)" }}
                   >
-                    <DeviceIcon iconUrl={conn.deviceIconUrl} alt={conn.deviceName} size={22} />
+                    <DeviceIcon iconUrl={conn.deviceIconUrl} alt={conn.deviceName} size={24} />
                     <span>{conn.deviceName}</span>
                   </span>
                 )}

@@ -1438,7 +1438,7 @@ export function DnsManager({
                         }}
                         title={`${c.client} (${c.count} 次查询)`}
                       >
-                        <DeviceIcon iconUrl={c.device_icon_url} alt={c.device_name || c.client} size={15} framed={false} />
+                        <DeviceIcon iconUrl={c.device_icon_url} alt={c.device_name || c.client} size={16} />
                         <span>{c.device_name !== c.client ? `${c.device_name} (${c.client})` : c.client}</span>
                       </button>
                     );
@@ -1531,7 +1531,7 @@ export function DnsManager({
                                 <DeviceIcon
                                   iconUrl={row.device_icon_url}
                                   alt={row.device_name || row.client}
-                                  size={28}
+                                  size={26}
                                 />
                                 {row.device_name && row.device_name !== row.client ? (
                                   <div className="min-w-0 flex-1">
@@ -1664,7 +1664,7 @@ export function DnsManager({
                                       <DeviceIcon
                                         iconUrl={row.device_icon_url}
                                         alt={row.device_name || row.client}
-                                        size={18}
+                                        size={20}
                                       />
                                       <span className="mono font-medium" style={{ color: "var(--text-primary)" }}>
                                         {row.device_name && row.device_name !== row.client
@@ -1791,7 +1791,7 @@ export function DnsManager({
                             <DeviceIcon
                               iconUrl={row.device_icon_url}
                               alt={row.device_name || row.client}
-                              size={20}
+                              size={22}
                             />
                             <span className="truncate">
                               {row.device_name !== row.client ? `${row.device_name} (${row.client})` : row.client}
