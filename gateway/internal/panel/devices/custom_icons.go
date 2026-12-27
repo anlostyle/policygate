@@ -229,9 +229,10 @@ func (t *customImportTransport) RoundTrip(r *http.Request) (*http.Response, erro
 		}
 	}
 	return (&http.Transport{
-		DisableKeepAlives:   true,
-		TLSClientConfig:     t.tlsConfig,
-		TLSHandshakeTimeout: 5 * time.Second,
+		DisableKeepAlives:      true,
+		MaxResponseHeaderBytes: 64 << 10,
+		TLSClientConfig:        t.tlsConfig,
+		TLSHandshakeTimeout:    5 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			_, port, err := net.SplitHostPort(addr)
 			if err != nil {
