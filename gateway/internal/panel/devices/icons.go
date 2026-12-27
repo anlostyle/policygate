@@ -204,6 +204,12 @@ func NormalizeSafeIconURL(raw string) (string, bool) {
 	if s == "" || strings.ContainsAny(s, "#\r\n\t ") {
 		return "", false
 	}
+	if rest, ok := strings.CutPrefix(s, "/api/devices/icon/custom/"); ok {
+		if _, _, valid := validCustomIconFile(rest); !valid {
+			return "", false
+		}
+		return "/api/devices/icon/custom/" + rest, true
+	}
 	if rest, ok := strings.CutPrefix(s, "/api/devices/icon/ui/"); ok {
 		u := strings.ToLower(rest)
 		if !validUIIconUUID(u) {
@@ -249,37 +255,40 @@ type iconFailure struct {
 // bounded upstream concurrency, a bounded disk footprint and short negative
 // caching across UniFi fingerprint, Ubiquiti public.json and dashboard-icons.
 type IconCache struct {
-	dir        string
-	baseURL    string
-	appBaseURL string
-	fetcher    iconFetcher
-	now        func() time.Time
-	maxFiles   int
-	maxBytes   int64
-	sem        chan struct{}
-	onWait     func() // tests only: a caller is about to wait for an in-flight fetch
-	writeMu    sync.Mutex
-	mu         sync.Mutex
-	inflight   map[string]*iconCall
-	neg        map[string]iconFailure
+	dir                string
+	baseURL            string
+	appBaseURL         string
+	fetcher            iconFetcher
+	customImportClient *http.Client
+	now                func() time.Time
+	maxFiles           int
+	maxBytes           int64
+	sem                chan struct{}
+	onWait             func() // tests only: a caller is about to wait for an in-flight fetch
+	writeMu            sync.Mutex
+	mu                 sync.Mutex
+	inflight           map[string]*iconCall
+	neg                map[string]iconFailure
 }
 
 func NewIconCache(dir string) *IconCache {
 	return &IconCache{
-		dir:        dir,
-		baseURL:    defaultIconCDNBase,
-		appBaseURL: defaultAppIconCDNBase,
-		fetcher:    iconFetcher{direct: newSafePublicClient(iconFetchTimeout), timeout: iconFetchTimeout},
-		now:        time.Now,
-		maxFiles:   maxIconCacheFiles,
-		maxBytes:   maxIconCacheBytes,
-		sem:        make(chan struct{}, maxConcurrentIconFetches),
-		inflight:   map[string]*iconCall{},
-		neg:        map[string]iconFailure{},
+		dir:                dir,
+		baseURL:            defaultIconCDNBase,
+		appBaseURL:         defaultAppIconCDNBase,
+		fetcher:            iconFetcher{direct: newSafePublicClient(iconFetchTimeout), timeout: iconFetchTimeout},
+		customImportClient: newSafeCustomImportClient(),
+		now:                time.Now,
+		maxFiles:           maxIconCacheFiles,
+		maxBytes:           maxIconCacheBytes,
+		sem:                make(chan struct{}, maxConcurrentIconFetches),
+		inflight:           map[string]*iconCall{},
+		neg:                map[string]iconFailure{},
 	}
 }
 
 func (c *IconCache) Register(m *http.ServeMux) {
+	m.HandleFunc("GET /api/devices/icon/custom/{file}", c.ServeCustomIcon)
 	m.HandleFunc("GET /api/devices/icon/ui/{uuid}", c.ServeUIIcon)
 	m.HandleFunc("GET /api/devices/icon/app/{slug}", c.ServeAppIcon)
 	m.HandleFunc("GET /api/devices/icon/{id}", c.ServeHTTP)

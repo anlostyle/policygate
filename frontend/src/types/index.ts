@@ -1458,6 +1458,27 @@ export interface DeviceIconOverrideRequest extends DeviceIconOverrideTarget {
   icon_url: string;
 }
 
+export interface CustomDeviceIconItem {
+  file: string;
+  icon_url: string;
+  format: string;
+  bytes: number;
+  updated_at: string;
+}
+
+export interface CustomDeviceIconsResponse {
+  items: CustomDeviceIconItem[];
+  count: number;
+}
+
+export interface CustomDeviceIconImportResponse {
+  ok: boolean;
+  file: string;
+  icon_url: string;
+  format: string;
+  bytes: number;
+}
+
 export interface EnrichConnectionsResponse {
   results: Record<string, ConnectionEnrichmentItem>;
 }

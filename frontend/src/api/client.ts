@@ -8,6 +8,8 @@ import type {
   RuntimeMode,
   ConnAgentEntry,
   ConnAgentsResponse,
+  CustomDeviceIconImportResponse,
+  CustomDeviceIconsResponse,
   DeviceIconCatalogResponse,
   DeviceIconCatalogSource,
   DeviceIconOverrideRequest,
@@ -685,6 +687,28 @@ export const api = {
     req<{ ok: boolean; key: string; removed: boolean }>("/api/devices/icon-override", {
       method: "DELETE",
       body: JSON.stringify(payload),
+    }),
+  listCustomDeviceIcons: () => req<CustomDeviceIconsResponse>("/api/devices/icons/custom"),
+  importDeviceIconUrl: (url: string) =>
+    req<CustomDeviceIconImportResponse>("/api/devices/icons/import-url", {
+      method: "POST",
+      body: JSON.stringify({ url }),
+    }),
+  uploadDeviceIcon: async (file: File): Promise<CustomDeviceIconImportResponse> => {
+    const form = new FormData();
+    form.append("file", file);
+    const res = await adminFetch("/api/devices/icons/upload", {
+      method: "POST",
+      body: form,
+    });
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
+    }
+    return res.json();
+  },
+  deleteCustomDeviceIcon: (file: string) =>
+    req<{ ok: boolean; deleted: boolean }>(`/api/devices/icons/custom/${encodeURIComponent(file)}`, {
+      method: "DELETE",
     }),
   getConnAgents: () => req<ConnAgentsResponse>("/api/traffic/agents"),
   enrichConnections: (

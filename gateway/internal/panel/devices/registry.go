@@ -246,6 +246,10 @@ func (d *DeviceRegistry) Snapshot() Snapshot {
 func (d *DeviceRegistry) RegisterIcons(m *http.ServeMux) {
 	if d.icons != nil {
 		d.icons.Register(m)
+		api.Bind(m, "POST /api/devices/icons/import-url", d.handleImportCustomIconURL)
+		m.HandleFunc("POST /api/devices/icons/upload", d.handleUploadCustomIcon)
+		api.Bind(m, "GET /api/devices/icons/custom", d.handleListCustomIcons)
+		api.Bind(m, "DELETE /api/devices/icons/custom/{file}", d.handleDeleteCustomIcon)
 	}
 	if d.catalog != nil {
 		api.Bind(m, "GET /api/devices/icons/catalog", d.handleIconCatalog)

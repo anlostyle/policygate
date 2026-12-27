@@ -83,6 +83,9 @@ test("DeviceIcon defaults to frameless immersive style and DevicesCenter falls b
   assert.match(pickerTsx, /getDeviceIconCatalog/);
   assert.match(pickerTsx, /setDeviceIconOverride/);
   assert.match(pickerTsx, /deleteDeviceIconOverride/);
+  assert.match(pickerTsx, /importDeviceIconUrl/);
+  assert.match(pickerTsx, /uploadDeviceIcon/);
+  assert.match(pickerTsx, /listCustomDeviceIcons/);
 
   for (const good of [
     "/api/devices/icon/4456",
@@ -90,6 +93,12 @@ test("DeviceIcon defaults to frameless immersive style and DevicesCenter falls b
     "/api/devices/icon/ui/1ec20a87-b6e0-74f4-6a7b-b85bd507200e",
     "/api/devices/icon/app/flaresolverr",
     "/api/devices/icon/app/adguard-home",
+    "/api/devices/icon/custom/0123456789abcdef0123456789abcdef.png",
+    "/api/devices/icon/custom/0123456789abcdef0123456789abcdef.webp",
+    "/api/devices/icon/custom/0123456789abcdef0123456789abcdef.jpg",
+    "/api/devices/icon/custom/0123456789abcdef0123456789abcdef.gif",
+    "/api/devices/icon/custom/0123456789abcdef0123456789abcdef.ico",
+    "/api/devices/icon/custom/0123456789abcdef0123456789abcdef.svg",
   ]) {
     assert.equal(isSafeDeviceIconUrl(good), true, good);
   }
@@ -102,6 +111,11 @@ test("DeviceIcon defaults to frameless immersive style and DevicesCenter falls b
     "/api/devices/icon/app/foo..bar",
     "/api/devices/icon/app/UpperCase",
     "/api/devices/icon/0",
+    "/api/devices/icon/custom/0123456789abcdef0123456789abcdef.html",
+    "/api/devices/icon/custom/0123456789ABCDEF0123456789ABCDEF.png",
+    "/api/devices/icon/custom/short.png",
+    "/api/devices/icon/custom/0123456789abcdef0123456789abcdef.png?x=1",
+    "/api/devices/icon/custom/../0123456789abcdef0123456789abcdef.png",
   ]) {
     assert.equal(isSafeDeviceIconUrl(bad), false, bad);
   }

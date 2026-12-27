@@ -67,6 +67,9 @@ export function isSafeDeviceIconUrl(url?: string | null): boolean {
   if (/^\/api\/devices\/icon\/app\/[a-z0-9][a-z0-9._-]{0,80}$/.test(trimmed) && !trimmed.includes("..")) {
     return true;
   }
+  if (/^\/api\/devices\/icon\/custom\/[0-9a-f]{32}\.(png|webp|jpg|gif|ico|svg)$/.test(trimmed)) {
+    return true;
+  }
   return false;
 }
 
