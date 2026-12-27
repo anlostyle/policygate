@@ -86,17 +86,23 @@ func (u UniFi) fetch(ctx context.Context, path string) ([]any, int, error) {
 func (u UniFi) classic() string { return "api/s/" + url.PathEscape(u.Site) + "/" }
 func (u UniFi) v2() string      { return "v2/api/site/" + url.PathEscape(u.Site) + "/" }
 
+// extractUniFiIcon returns the first usable fingerprint ID. A present but zero
+// or malformed candidate falls through to the next one.
 func extractUniFiIcon(v M) (id, engine string, rank int) {
 	fp := api.Obj(v["fingerprint"])
-	engine = parseIconEngine(api.Default(fp["computed_engine"], v["icon_engine"]))
-	if id = parsePositiveIconID(api.Default(v["dev_id_override"], fp["dev_id_override"])); id != "" {
-		return id, engine, 3
-	}
-	if id = parsePositiveIconID(fp["computed_dev_id"]); id != "" {
-		return id, engine, 2
-	}
-	if id = parsePositiveIconID(v["dev_id"]); id != "" {
-		return id, engine, 1
+	engine = api.Or(parseIconEngine(fp["computed_engine"]), parseIconEngine(v["icon_engine"]))
+	for _, candidate := range []struct {
+		value any
+		rank  int
+	}{
+		{v["dev_id_override"], 3},
+		{fp["dev_id_override"], 3},
+		{fp["computed_dev_id"], 2},
+		{v["dev_id"], 1},
+	} {
+		if id = parsePositiveIconID(candidate.value); id != "" {
+			return id, engine, candidate.rank
+		}
 	}
 	return "", engine, 0
 }

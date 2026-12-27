@@ -873,7 +873,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
             {!kpis?.top_client?.container_name && (
               <DeviceIcon
                 iconUrl={kpis?.top_client?.device_icon_url}
-                alt={kpis?.top_client?.display_name || ""}
+                alt=""
                 size={26}
               />
             )}
@@ -993,7 +993,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
                         <>
                           <DeviceIcon
                             iconUrl={c.device_icon_url}
-                            alt={c.display_name}
+                            alt=""
                             size={24}
                           />
                           <span className="font-medium truncate" title={`${c.display_name} (${c.source_ip})`}>

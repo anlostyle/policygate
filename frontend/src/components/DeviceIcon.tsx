@@ -30,7 +30,7 @@ export function DeviceIcon({
   const valid = isSafeDeviceIconUrl(normalized) && failedUrl !== normalized;
 
   if (!valid) {
-    return fallback ? <>{fallback}</> : null;
+    return fallback != null ? <>{fallback}</> : null;
   }
 
   const padding = framed ? Math.max(2, Math.round(size * 0.1)) : 0;

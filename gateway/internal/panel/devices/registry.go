@@ -77,6 +77,14 @@ func (d *DeviceRegistry) openwrtSecretsDir() string {
 	return ""
 }
 
+// iconProxy reads the live setting so a panel change applies without restart.
+func (d *DeviceRegistry) iconProxy() string {
+	if d.Settings == nil {
+		return strings.TrimSpace(d.Config.SubFetchProxy)
+	}
+	return strings.TrimSpace(d.Runtime().SubFetchProxy)
+}
+
 func New(s *api.State) *DeviceRegistry {
 	d := &DeviceRegistry{
 		State:          s,
@@ -86,6 +94,7 @@ func New(s *api.State) *DeviceRegistry {
 		ikuaiClients:   map[string]M{},
 		openwrtClients: map[string]M{},
 	}
+	d.icons.fetcher.proxyFunc = d.iconProxy
 	var data M
 	if file, err := store.OpenFile(s.DataDir, aliasesFile); err == nil {
 		file.Chmod(0600)

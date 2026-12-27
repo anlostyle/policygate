@@ -2,15 +2,15 @@ package devices
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"net"
+	"image/png"
 	"net/http"
-	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,14 +22,26 @@ import (
 const (
 	defaultIconCDNBase = "https://static.ui.com/fingerprint"
 	maxIconBytes       = 512 * 1024
-	iconFetchTimeout   = 8 * time.Second
-	iconNegCacheTTL    = 10 * time.Minute
-	iconNegCacheMax    = 4096
+	maxIconDimension   = 4096
+	iconFetchTimeout   = 8 * time.Second  // one attempt
+	iconFetchBudget    = 14 * time.Second // proxy attempt plus direct fallback
+	iconQueueTimeout   = 10 * time.Second
+
+	iconNegCacheTTL  = 10 * time.Minute // upstream says the icon does not exist
+	iconTempCooldown = 15 * time.Second // timeouts, 5xx and other transient failures
+	iconNegCacheMax  = 4096
+
+	maxConcurrentIconFetches = 16
+	maxPendingIconFetches    = 256
+	maxIconCacheFiles        = 2048
+	maxIconCacheBytes        = 128 << 20
 )
 
 var (
-	pngMagic        = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
-	errIconNotFound = errors.New("device icon not found")
+	pngMagic           = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+	errIconNotFound    = errors.New("device icon not found")
+	errIconUnavailable = errors.New("device icon temporarily unavailable")
+	errIconBusy        = errors.New("too many pending device icon fetches")
 )
 
 // validIconID matches ^[1-9][0-9]{0,7}$ strictly.
@@ -128,88 +140,46 @@ func IconURL(iconID, iconEngine string) string {
 	return "/api/devices/icon/" + iconID + "?engine=" + engine
 }
 
-func isPublicIconIP(addr netip.Addr) bool {
-	addr = addr.Unmap()
-	if !addr.IsValid() || !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
-		return false
-	}
-	if addr.Is4() {
-		if in(addr, "100.64.0.0/10", "0.0.0.0/8", "192.0.0.0/24", "192.0.2.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4") {
-			return false
-		}
-	} else if in(addr, "2001:db8::/32", "fc00::/7", "fe80::/10") {
-		return false
-	}
-	return true
-}
-
-func newSafeIconClient() *http.Client {
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
-	tr := &http.Transport{
-		DisableKeepAlives: true,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-			if err != nil {
-				return nil, err
-			}
-			var lastErr error
-			for _, ip := range ips {
-				if !isPublicIconIP(ip) {
-					continue
-				}
-				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-				if dialErr == nil {
-					return conn, nil
-				}
-				lastErr = dialErr
-			}
-			if lastErr != nil {
-				return nil, lastErr
-			}
-			return nil, errors.New("blocked non-public icon upstream address")
-		},
-	}
-	return &http.Client{
-		Timeout:   iconFetchTimeout,
-		Transport: tr,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-}
-
 type iconCall struct {
 	done chan struct{}
 	data []byte
 	err  error
 }
 
+type iconFailure struct {
+	until time.Time
+	err   error
+}
+
 // IconCache caches validated UniFi device PNG icons on disk with singleflight
-// deduplication and short negative caching.
+// deduplication, bounded upstream concurrency, a bounded disk footprint and
+// short negative caching.
 type IconCache struct {
 	dir      string
 	baseURL  string
-	client   *http.Client
-	negTTL   time.Duration
+	fetcher  iconFetcher
 	now      func() time.Time
+	maxFiles int
+	maxBytes int64
+	sem      chan struct{}
+	onWait   func() // tests only: a caller is about to wait for an in-flight fetch
+	writeMu  sync.Mutex
 	mu       sync.Mutex
 	inflight map[string]*iconCall
-	neg      map[string]time.Time
+	neg      map[string]iconFailure
 }
 
 func NewIconCache(dir string) *IconCache {
 	return &IconCache{
 		dir:      dir,
 		baseURL:  defaultIconCDNBase,
-		client:   newSafeIconClient(),
-		negTTL:   iconNegCacheTTL,
+		fetcher:  iconFetcher{direct: newSafePublicClient(iconFetchTimeout), timeout: iconFetchTimeout},
 		now:      time.Now,
+		maxFiles: maxIconCacheFiles,
+		maxBytes: maxIconCacheBytes,
+		sem:      make(chan struct{}, maxConcurrentIconFetches),
 		inflight: map[string]*iconCall{},
-		neg:      map[string]time.Time{},
+		neg:      map[string]iconFailure{},
 	}
 }
 
@@ -228,8 +198,20 @@ func (c *IconCache) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data, err := c.Get(r.Context(), engine, id)
+	writeIconResponse(w, data, err)
+}
+
+func writeIconResponse(w http.ResponseWriter, data []byte, err error) {
 	if err != nil {
-		auth.WriteJSON(w, http.StatusNotFound, map[string]string{"detail": "Device icon not found"})
+		status, detail := http.StatusBadGateway, "Device icon temporarily unavailable"
+		switch {
+		case errors.Is(err, errIconNotFound):
+			status, detail = http.StatusNotFound, "Device icon not found"
+		case errors.Is(err, errIconBusy):
+			status, detail = http.StatusServiceUnavailable, "Too many pending device icon requests"
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		auth.WriteJSON(w, status, map[string]string{"detail": detail})
 		return
 	}
 	w.Header().Set("Content-Type", "image/png")
@@ -239,27 +221,85 @@ func (c *IconCache) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
-func (c *IconCache) cachePath(engine, id string) string {
-	return filepath.Join(c.dir, engine+"_"+id+".png")
+// validIconPNG checks the PNG header structure and its declared dimensions,
+// not just the signature.
+func validIconPNG(data []byte) bool {
+	if !bytes.HasPrefix(data, pngMagic) {
+		return false
+	}
+	cfg, err := png.DecodeConfig(bytes.NewReader(data))
+	return err == nil && cfg.Width > 0 && cfg.Height > 0 && cfg.Width <= maxIconDimension && cfg.Height <= maxIconDimension
 }
 
 func readCachedPNG(path string) ([]byte, bool) {
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() <= int64(len(pngMagic)) || info.Size() > maxIconBytes {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxIconBytes {
 		return nil, false
 	}
 	data, err := os.ReadFile(path)
-	if err != nil || len(data) <= len(pngMagic) || len(data) > maxIconBytes || !bytes.HasPrefix(data, pngMagic) {
+	if err != nil || len(data) > maxIconBytes || !validIconPNG(data) {
 		return nil, false
 	}
 	return data, true
 }
 
-func (c *IconCache) writeCachedPNG(path string, data []byte) error {
+// isProxyCacheFile matches only files written by getCached, so eviction never
+// touches anything else that lives in the cache directory.
+func isProxyCacheFile(name string) bool {
+	stem, ok := strings.CutSuffix(name, ".png")
+	if !ok {
+		return false
+	}
+	engine, id, ok := strings.Cut(stem, "_")
+	return ok && validIconEngine(engine) && validIconID(id)
+}
+
+// makeRoom evicts the oldest cached icons until one more file of the given
+// size fits within the file-count and total-size quota.
+func (c *IconCache) makeRoom(name string, size int64) error {
+	entries, err := os.ReadDir(c.dir)
+	if err != nil {
+		return err
+	}
+	var files []os.FileInfo
+	total := size
+	for _, entry := range entries {
+		if entry.Name() == name || !entry.Type().IsRegular() || !isProxyCacheFile(entry.Name()) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		files = append(files, info)
+		total += info.Size()
+	}
+	if len(files) < c.maxFiles && total <= c.maxBytes {
+		return nil
+	}
+	slices.SortFunc(files, func(a, b os.FileInfo) int {
+		return cmp.Or(a.ModTime().Compare(b.ModTime()), strings.Compare(a.Name(), b.Name()))
+	})
+	for len(files) > 0 && (len(files) >= c.maxFiles || total > c.maxBytes) {
+		if err := os.Remove(filepath.Join(c.dir, files[0].Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		total -= files[0].Size()
+		files = files[1:]
+	}
+	return nil
+}
+
+func (c *IconCache) writeCachedPNG(name string, data []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	if err := os.MkdirAll(c.dir, 0700); err != nil {
 		return err
 	}
 	_ = os.Chmod(c.dir, 0700)
+	if err := c.makeRoom(name, int64(len(data))); err != nil {
+		return err
+	}
 	tmp, err := os.CreateTemp(c.dir, ".icon-*.tmp")
 	if err != nil {
 		return err
@@ -282,100 +322,122 @@ func (c *IconCache) writeCachedPNG(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := os.Rename(tmpName, filepath.Join(c.dir, name)); err != nil {
 		return err
 	}
 	ok = true
 	return nil
 }
 
-func (c *IconCache) fetchUpstream(ctx context.Context, engine, id string) ([]byte, error) {
-	target := fmt.Sprintf("%s/%s/%s_101x101.png", strings.TrimRight(c.baseURL, "/"), engine, id)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
-	if err != nil {
-		return nil, errIconNotFound
+// acquire reserves one upstream fetch slot or gives up when ctx ends.
+func (c *IconCache) acquire(ctx context.Context) error {
+	select {
+	case c.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return errIconBusy
 	}
-	req.Header.Set("Accept", "image/png")
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, errIconNotFound
+}
+
+func (c *IconCache) fetchUpstream(target string) ([]byte, error) {
+	queueCtx, cancelQueue := context.WithTimeout(context.Background(), iconQueueTimeout)
+	defer cancelQueue()
+	if err := c.acquire(queueCtx); err != nil {
+		return nil, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	defer func() { <-c.sem }()
+	ctx, cancel := context.WithTimeout(context.Background(), iconFetchBudget)
+	defer cancel()
+	data, status, err := c.fetcher.get(ctx, target, "image/png", maxIconBytes)
+	switch {
+	case status == http.StatusNotFound || status == http.StatusGone:
 		return nil, errIconNotFound
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxIconBytes+1))
-	if err != nil || len(data) <= len(pngMagic) || len(data) > maxIconBytes || !bytes.HasPrefix(data, pngMagic) {
-		return nil, errIconNotFound
+	case err != nil || status != http.StatusOK || !validIconPNG(data):
+		return nil, errIconUnavailable
 	}
 	return data, nil
 }
 
-func (c *IconCache) Get(ctx context.Context, engine, id string) ([]byte, error) {
-	if !validIconID(id) || !validIconEngine(engine) {
-		return nil, errIconNotFound
+// remember records a failed fetch. Only a definitive upstream 404/410 is held
+// for long; a saturated queue says nothing about the icon and is not recorded.
+// The caller holds c.mu.
+func (c *IconCache) remember(key string, err error) {
+	ttl := iconTempCooldown
+	switch {
+	case err == nil:
+		delete(c.neg, key)
+		return
+	case errors.Is(err, errIconBusy):
+		return
+	case errors.Is(err, errIconNotFound):
+		ttl = iconNegCacheTTL
 	}
-	path := c.cachePath(engine, id)
-	if data, ok := readCachedPNG(path); ok {
+	t := c.now()
+	if len(c.neg) >= iconNegCacheMax {
+		for k, f := range c.neg {
+			if !t.Before(f.until) {
+				delete(c.neg, k)
+			}
+		}
+		if len(c.neg) >= iconNegCacheMax {
+			c.neg = map[string]iconFailure{}
+		}
+	}
+	c.neg[key] = iconFailure{t.Add(ttl), err}
+}
+
+// getCached serves <dir>/<key>.png, fetching it from target on a miss.
+func (c *IconCache) getCached(ctx context.Context, key, target string) ([]byte, error) {
+	name := key + ".png"
+	if data, ok := readCachedPNG(filepath.Join(c.dir, name)); ok {
 		return data, nil
 	}
-	key := engine + "_" + id
-	now := c.now()
 	c.mu.Lock()
-	if exp, ok := c.neg[key]; ok {
-		if now.Before(exp) {
+	if f, ok := c.neg[key]; ok {
+		if c.now().Before(f.until) {
 			c.mu.Unlock()
-			return nil, errIconNotFound
+			return nil, f.err
 		}
 		delete(c.neg, key)
 	}
-	if call, ok := c.inflight[key]; ok {
-		c.mu.Unlock()
-		select {
-		case <-call.done:
-			return call.data, call.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
+	call, ok := c.inflight[key]
+	if !ok {
+		if len(c.inflight) >= maxPendingIconFetches {
+			c.mu.Unlock()
+			return nil, errIconBusy
 		}
-	}
-	call := &iconCall{done: make(chan struct{})}
-	c.inflight[key] = call
-	c.mu.Unlock()
-
-	go func() {
-		fetchCtx, cancel := context.WithTimeout(context.Background(), iconFetchTimeout)
-		defer cancel()
-		data, err := c.fetchUpstream(fetchCtx, engine, id)
-		if err == nil {
-			_ = c.writeCachedPNG(path, data)
-		}
-		c.mu.Lock()
-		call.data, call.err = data, err
-		delete(c.inflight, key)
-		if err != nil {
-			t := c.now()
-			if len(c.neg) >= iconNegCacheMax {
-				for k, exp := range c.neg {
-					if !t.Before(exp) {
-						delete(c.neg, k)
-					}
-				}
-				if len(c.neg) >= iconNegCacheMax {
-					c.neg = map[string]time.Time{}
-				}
+		call = &iconCall{done: make(chan struct{})}
+		c.inflight[key] = call
+		// Detached from ctx: a disconnecting caller must not fail the others.
+		go func() {
+			data, err := c.fetchUpstream(target)
+			if err == nil {
+				_ = c.writeCachedPNG(name, data)
 			}
-			c.neg[key] = t.Add(c.negTTL)
-		} else {
-			delete(c.neg, key)
-		}
-		close(call.done)
-		c.mu.Unlock()
-	}()
-
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			call.data, call.err = data, err
+			delete(c.inflight, key)
+			c.remember(key, err)
+			close(call.done)
+		}()
+	}
+	c.mu.Unlock()
+	if c.onWait != nil {
+		c.onWait()
+	}
 	select {
 	case <-call.done:
 		return call.data, call.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+func (c *IconCache) Get(ctx context.Context, engine, id string) ([]byte, error) {
+	if !validIconID(id) || !validIconEngine(engine) {
+		return nil, errIconNotFound
+	}
+	target := fmt.Sprintf("%s/%s/%s_101x101.png", strings.TrimRight(c.baseURL, "/"), engine, id)
+	return c.getCached(ctx, engine+"_"+id, target)
 }

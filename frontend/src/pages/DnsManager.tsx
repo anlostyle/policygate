@@ -1438,7 +1438,7 @@ export function DnsManager({
                         }}
                         title={`${c.client} (${c.count} 次查询)`}
                       >
-                        <DeviceIcon iconUrl={c.device_icon_url} alt={c.device_name || c.client} size={16} />
+                        <DeviceIcon iconUrl={c.device_icon_url} alt="" size={16} />
                         <span>{c.device_name !== c.client ? `${c.device_name} (${c.client})` : c.client}</span>
                       </button>
                     );
@@ -1530,7 +1530,7 @@ export function DnsManager({
                               <div className="flex items-center gap-2 min-w-0">
                                 <DeviceIcon
                                   iconUrl={row.device_icon_url}
-                                  alt={row.device_name || row.client}
+                                  alt=""
                                   size={26}
                                 />
                                 {row.device_name && row.device_name !== row.client ? (
@@ -1663,7 +1663,7 @@ export function DnsManager({
                                       <span>客户端：</span>
                                       <DeviceIcon
                                         iconUrl={row.device_icon_url}
-                                        alt={row.device_name || row.client}
+                                        alt=""
                                         size={20}
                                       />
                                       <span className="mono font-medium" style={{ color: "var(--text-primary)" }}>
@@ -1790,7 +1790,7 @@ export function DnsManager({
                           <span className="inline-flex items-center gap-1.5 min-w-0" style={{ color: "var(--text-secondary)" }}>
                             <DeviceIcon
                               iconUrl={row.device_icon_url}
-                              alt={row.device_name || row.client}
+                              alt=""
                               size={22}
                             />
                             <span className="truncate">

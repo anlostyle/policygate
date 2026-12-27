@@ -29,7 +29,7 @@ function Identity({ device: d }: { device: Device }) {
       <span className={hasRealIcon ? "device-icon has-real-icon" : "device-icon"}>
         <DeviceIcon
           iconUrl={candidateIconUrl}
-          alt={d.name}
+          alt=""
           size={34}
           fallback={<Icon size={17} />}
           onError={() => {

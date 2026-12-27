@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"image"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,7 +22,15 @@ import (
 )
 
 func minimalPNG() []byte {
-	return append(append([]byte(nil), pngMagic...), []byte("IHDR-test-png-payload")...)
+	return pngWithSize(1, 1)
+}
+
+func pngWithSize(w, h int) []byte {
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewGray(image.Rect(0, 0, w, h))); err != nil {
+		panic(err)
+	}
+	return buf.Bytes()
 }
 
 func TestUniFiIconPriorityAndFallback(t *testing.T) {
@@ -175,25 +185,24 @@ func TestUniFiIconPriorityAndFallback(t *testing.T) {
 	})
 }
 
-func TestIconCacheProxySecurityAndCaching(t *testing.T) {
-	png := minimalPNG()
+func TestIconCacheServingAndCaching(t *testing.T) {
+	icon := minimalPNG()
 	var upstreamHits atomic.Int32
 	gate := make(chan struct{})
-	var gateOnce sync.Once
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamHits.Add(1)
 		switch r.URL.Path {
 		case "/0/4456_101x101.png":
 			w.Header().Set("Content-Type", "image/png")
-			_, _ = w.Write(png)
+			_, _ = w.Write(icon)
 		case "/0/4457_101x101.png":
 			<-gate
 			w.Header().Set("Content-Type", "image/png")
-			_, _ = w.Write(png)
+			_, _ = w.Write(icon)
 		case "/2/999_101x101.png":
 			w.Header().Set("Content-Type", "image/png")
-			_, _ = w.Write(png)
+			_, _ = w.Write(icon)
 		case "/0/1234_101x101.png":
 			// Invalid PNG magic (HTML payload).
 			w.Header().Set("Content-Type", "text/html")
@@ -212,7 +221,7 @@ func TestIconCacheProxySecurityAndCaching(t *testing.T) {
 	cacheDir := filepath.Join(t.TempDir(), "device_icons")
 	ic := NewIconCache(cacheDir)
 	ic.baseURL = upstream.URL
-	ic.client = upstream.Client()
+	ic.fetcher.direct = upstream.Client()
 	ic.now = func() time.Time { return now }
 
 	mux := http.NewServeMux()
@@ -224,7 +233,7 @@ func TestIconCacheProxySecurityAndCaching(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("first fetch status = %d, body = %s", w.Code, w.Body.String())
 	}
-	if !bytes.Equal(w.Body.Bytes(), png) {
+	if !bytes.Equal(w.Body.Bytes(), icon) {
 		t.Fatal("returned png mismatch")
 	}
 	if got := w.Header().Get("Content-Type"); got != "image/png" {
@@ -250,14 +259,14 @@ func TestIconCacheProxySecurityAndCaching(t *testing.T) {
 	// 2. Second request hits disk cache without calling upstream.
 	w2 := httptest.NewRecorder()
 	mux.ServeHTTP(w2, httptest.NewRequest("GET", "/api/devices/icon/4456", nil))
-	if w2.Code != http.StatusOK || !bytes.Equal(w2.Body.Bytes(), png) || upstreamHits.Load() != 1 {
+	if w2.Code != http.StatusOK || !bytes.Equal(w2.Body.Bytes(), icon) || upstreamHits.Load() != 1 {
 		t.Fatalf("disk cache miss: status=%d hits=%d", w2.Code, upstreamHits.Load())
 	}
 
 	// 3. Explicit engine query parameter.
 	wEngine := httptest.NewRecorder()
 	mux.ServeHTTP(wEngine, httptest.NewRequest("GET", "/api/devices/icon/999?engine=2", nil))
-	if wEngine.Code != http.StatusOK || !bytes.Equal(wEngine.Body.Bytes(), png) {
+	if wEngine.Code != http.StatusOK || !bytes.Equal(wEngine.Body.Bytes(), icon) {
 		t.Fatalf("engine=2 fetch failed: %d", wEngine.Code)
 	}
 	if _, err := os.Stat(filepath.Join(cacheDir, "2_999.png")); err != nil {
@@ -267,21 +276,28 @@ func TestIconCacheProxySecurityAndCaching(t *testing.T) {
 	// 4. Singleflight deduplication prevents thundering herd on concurrent misses.
 	beforeSF := upstreamHits.Load()
 	var wg sync.WaitGroup
-	errs := make(chan error, 6)
-	for i := 0; i < 6; i++ {
+	const callers = 6
+	errs := make(chan error, callers)
+	joined := make(chan struct{}, callers)
+	ic.onWait = func() { joined <- struct{}{} }
+	for i := 0; i < callers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			rec := httptest.NewRecorder()
 			mux.ServeHTTP(rec, httptest.NewRequest("GET", "/api/devices/icon/4457", nil))
-			if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), png) {
+			if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), icon) {
 				errs <- fmt.Errorf("status=%d len=%d", rec.Code, rec.Body.Len())
 			}
 		}()
 	}
-	time.Sleep(40 * time.Millisecond)
-	gateOnce.Do(func() { close(gate) })
+	// Release the upstream only once every caller waits on the same fetch.
+	for i := 0; i < callers; i++ {
+		<-joined
+	}
+	close(gate)
 	wg.Wait()
+	ic.onWait = nil
 	close(errs)
 	for err := range errs {
 		t.Fatal(err)
@@ -317,8 +333,8 @@ func TestIconCacheProxySecurityAndCaching(t *testing.T) {
 	for _, badID := range []string{"1234", "1235"} {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, httptest.NewRequest("GET", "/api/devices/icon/"+badID, nil))
-		if rec.Code != http.StatusNotFound {
-			t.Fatalf("bad upstream payload %s status = %d, want 404", badID, rec.Code)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("bad upstream payload %s status = %d, want 502", badID, rec.Code)
 		}
 		if _, err := os.Stat(filepath.Join(cacheDir, "0_"+badID+".png")); !os.IsNotExist(err) {
 			t.Fatalf("invalid icon %s should not be written to disk", badID)

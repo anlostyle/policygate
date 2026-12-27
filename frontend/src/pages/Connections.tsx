@@ -401,7 +401,7 @@ function ConnectionDetailPanel({
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-1.5 min-w-0">
-                  <DeviceIcon iconUrl={conn.deviceIconUrl} alt={conn.deviceName} size={22} />
+                  <DeviceIcon iconUrl={conn.deviceIconUrl} alt="" size={22} />
                   <span className="font-medium break-all" style={{ color: "var(--text-primary)" }}>
                     {conn.deviceName}
                   </span>
@@ -1436,7 +1436,7 @@ export function Connections({ onAddRule, initialSearch = "" }: ConnectionsProps)
                       style={{ color: active ? "rgba(255, 255, 255, 0.92)" : "var(--accent)" }}
                     />
                   ) : (
-                    <DeviceIcon iconUrl={p.iconUrl} alt={p.label} size={16} />
+                    <DeviceIcon iconUrl={p.iconUrl} alt="" size={16} />
                   )}
                   <span className="truncate max-w-[168px]">{p.label}</span>
                   <span className="mono tabular-nums text-[10px] opacity-75">{p.count}</span>
@@ -1825,7 +1825,7 @@ export function Connections({ onAddRule, initialSearch = "" }: ConnectionsProps)
                         </div>
                       ) : (
                         <div className="flex items-center gap-2 min-w-0">
-                          <DeviceIcon iconUrl={c.deviceIconUrl} alt={c.deviceName} size={26} />
+                          <DeviceIcon iconUrl={c.deviceIconUrl} alt="" size={26} />
                           <div className="min-w-0 flex-1">
                             <div
                               className="font-medium truncate text-[11.5px]"
@@ -2072,7 +2072,7 @@ export function Connections({ onAddRule, initialSearch = "" }: ConnectionsProps)
                         </span>
                       ) : (
                         <span className="inline-flex items-center gap-1.5 font-medium" style={{ color: "var(--text-primary)" }}>
-                          <DeviceIcon iconUrl={c.deviceIconUrl} alt={c.deviceName} size={20} />
+                          <DeviceIcon iconUrl={c.deviceIconUrl} alt="" size={20} />
                           <span>{c.deviceName}</span>
                         </span>
                       )}

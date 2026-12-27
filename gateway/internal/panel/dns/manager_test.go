@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -243,5 +244,49 @@ func TestDNSQuerylogAndTopClientsIncludeDeviceIconURL(t *testing.T) {
 	row := api.Obj(items[0])
 	if api.S(row, "device_name") != "Sonos Arc Ultra" || api.S(row, "device_source") != "manual" || api.S(row, "device_icon_url") != "/api/devices/icon/4456" {
 		t.Fatalf("unexpected row: %v", row)
+	}
+
+	// top_clients comes from the AdGuard Home statistics behind /api/dns/status.
+	agh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/control/status":
+			_ = json.NewEncoder(w).Encode(api.M{"running": true, "protection_enabled": true, "version": "v0"})
+		case "/control/stats":
+			_ = json.NewEncoder(w).Encode(api.M{"num_dns_queries": 9, "top_clients": []api.M{{"10.0.0.81": 7}, {"10.0.0.82": 2}}})
+		default:
+			_ = json.NewEncoder(w).Encode(api.M{})
+		}
+	}))
+	defer agh.Close()
+	aghCfg := config.Settings{
+		DataDir: st.DataDir, SecretsDir: st.SecretsDir, AGHEnvPath: filepath.Join(st.SecretsDir, "adguard.env"),
+		Runtime: config.Runtime{DNSProvider: "adguard"},
+	}
+	aghState := &api.State{PolicyStore: st, Config: aghCfg, Settings: config.NewRuntimeSettingsStore(aghCfg, st)}
+	if err := config.WriteEnv(aghCfg.AGHEnvPath, "AGH_URL="+agh.URL); err != nil {
+		t.Fatal(err)
+	}
+	aghMux := http.NewServeMux()
+	(&Manager{Manager: &gwdriver.Manager{State: aghState}, DeviceLookup: mgr.DeviceLookup}).Register(aghMux)
+	w = httptest.NewRecorder()
+	aghMux.ServeHTTP(w, httptest.NewRequest("GET", "/api/dns/status", nil))
+	out = nil
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != http.StatusOK {
+		t.Fatalf("status = %d %v %s", w.Code, err, w.Body)
+	}
+	clients := api.Arr(out["top_clients"])
+	if len(clients) != 2 {
+		t.Fatalf("top_clients = %v", out)
+	}
+	for i, want := range []api.M{
+		{"client": "10.0.0.81", "device_name": "Sonos Arc Ultra", "device_source": "manual", "device_icon_url": "/api/devices/icon/4456"},
+		{"client": "10.0.0.82", "device_name": "10.0.0.82", "device_source": "ip", "device_icon_url": ""},
+	} {
+		got := api.Obj(clients[i])
+		for key, value := range want {
+			if got[key] != value {
+				t.Errorf("top_clients[%d].%s = %v, want %v", i, key, got[key], value)
+			}
+		}
 	}
 }

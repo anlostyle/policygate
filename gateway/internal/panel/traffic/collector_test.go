@@ -187,9 +187,12 @@ func TestTrafficEndpointsIncludeDeviceIconURL(t *testing.T) {
 	}
 
 	// 3. /api/traffic/enrich-connections
-	enriched := c.Enrich(context.Background(), map[string]M{
-		"conn-1": {"id": "conn-1", "sourceIP": "10.0.0.81"},
-	})
+	wEnrich := httptest.NewRecorder()
+	mux.ServeHTTP(wEnrich, httptest.NewRequest("POST", "/api/traffic/enrich-connections", strings.NewReader(`{"connections":[{"id":"conn-1","sourceIP":"10.0.0.81","sourcePort":"50000"}]}`)))
+	var enriched M
+	if wEnrich.Code != 200 || json.Unmarshal(wEnrich.Body.Bytes(), &enriched) != nil {
+		t.Fatalf("enrich: %d %s", wEnrich.Code, wEnrich.Body.String())
+	}
 	item := api.Obj(api.Obj(enriched["results"])["conn-1"])
 	if api.S(item, "device_name") != "Sonos Arc Ultra" || api.S(item, "device_source") != "manual" || api.S(item, "device_icon_url") != "/api/devices/icon/4456" {
 		t.Fatalf("unexpected enrich item: %v", item)
