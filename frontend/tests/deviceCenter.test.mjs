@@ -128,4 +128,8 @@ test("device icons next to a visible name are decorative for screen readers", ()
     assert.ok(icons.length > 0, file);
     for (const icon of icons) assert.match(icon.slice(0, icon.indexOf("/>")), /\balt=""/, file);
   }
+  // In the picker, only an imported icon has no visible name of its own.
+  const picker = fs.readFileSync(new URL("../src/components/DeviceIconPickerModal.tsx", import.meta.url), "utf8");
+  const alts = picker.split(/<DeviceIcon\s/).slice(1).map((icon) => icon.match(/\balt=(""|\{[^}]*\})/)?.[1]);
+  assert.deepEqual(alts, ['""', "{item.file}", '""']);
 });

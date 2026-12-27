@@ -3,6 +3,7 @@ package devices
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -262,7 +263,7 @@ func TestIconCatalogMultiSourceSearchCachingAndDegradation(t *testing.T) {
 	cat := NewIconCatalog(catalogDir, unifiEnv)
 	cat.appMetaURL = srv.URL + "/metadata.json"
 	cat.uiPublicURL = srv.URL + "/public.json"
-	cat.publicClient = srv.Client()
+	cat.fetcher.direct = srv.Client()
 
 	// 1. Partial failure on ui source must not break app or unifi search.
 	failUI.Store(true)
@@ -298,7 +299,7 @@ func TestIconCatalogMultiSourceSearchCachingAndDegradation(t *testing.T) {
 	catCold := NewIconCatalog(catalogDir, unifiEnv)
 	catCold.appMetaURL = srv.URL + "/metadata.json"
 	catCold.uiPublicURL = srv.URL + "/public.json"
-	catCold.publicClient = srv.Client()
+	catCold.fetcher.direct = srv.Client()
 	catCold.now = cat.now
 	resCold := catCold.Search(context.Background(), "all", "", 48)
 	if len(resCold["items"].([]IconCatalogItem)) < 5 {
@@ -313,7 +314,7 @@ func TestIconCatalogMultiSourceSearchCachingAndDegradation(t *testing.T) {
 	catNoUniFi := NewIconCatalog(filepath.Join(t.TempDir(), "catalogs"), filepath.Join(t.TempDir(), "missing.env"))
 	catNoUniFi.appMetaURL = srv.URL + "/metadata.json"
 	catNoUniFi.uiPublicURL = srv.URL + "/public.json"
-	catNoUniFi.publicClient = srv.Client()
+	catNoUniFi.fetcher.direct = srv.Client()
 	resNoUniFi := catNoUniFi.Search(context.Background(), "all", "qbittorrent", 10)
 	sources := api.Obj(resNoUniFi["sources"])
 	if api.Obj(sources["unifi"])["available"] != false {
@@ -454,5 +455,55 @@ func TestIconOverrideCRUDPriorityAndOverview(t *testing.T) {
 	}
 	if got := reloaded.Snapshot().IconURL("192.168.1.20"); got != "/api/devices/icon/4456" || reloaded.Snapshot().HasCustomIcon("192.168.1.20") {
 		t.Fatalf("after delete should fall back to UniFi 4456, got %q custom=%v", got, reloaded.Snapshot().HasCustomIcon("192.168.1.20"))
+	}
+}
+
+// Icon metadata and app icons share the live fetch proxy setting.
+func TestIconCatalogAndAppIconsUseSubFetchProxy(t *testing.T) {
+	icon := minimalPNG()
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Host + r.URL.Path {
+		case "cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/metadata.json":
+			fmt.Fprint(w, `{"proxmox-backup-server":{"aliases":["Proxmox Backup Server"],"categories":["Backup"]}}`)
+		case "cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/proxmox-backup-server.png":
+			http.Redirect(w, r, "https://raw.githubusercontent.com/homarr-labs/dashboard-icons/HEAD/png/proxmox-backup-server.png", http.StatusMovedPermanently)
+		case "raw.githubusercontent.com/homarr-labs/dashboard-icons/HEAD/png/proxmox-backup-server.png":
+			_, _ = w.Write(icon)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer origin.Close()
+	proxy := newConnectProxy(t, origin)
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Settings{DataDir: st.DataDir, SecretsDir: st.SecretsDir}
+	cfg.SubFetchProxy = proxy.URL
+	reg := New(&api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)})
+	var direct atomic.Int32
+	insecure := &tls.Config{InsecureSkipVerify: true}
+	reg.catalog.fetcher.direct, reg.catalog.fetcher.proxyTLS = failingClient(&direct), insecure
+	reg.icons.fetcher.direct, reg.icons.fetcher.proxyTLS = failingClient(&direct), insecure
+
+	items := reg.catalog.Search(context.Background(), "app", "proxmox", 10)["items"].([]IconCatalogItem)
+	if len(items) != 1 || items[0].IconURL != "/api/devices/icon/app/proxmox-backup-server" {
+		t.Fatalf("catalog via proxy = %+v", items)
+	}
+	got, err := reg.icons.GetApp(context.Background(), "proxmox-backup-server")
+	if err != nil || !bytes.Equal(got, icon) {
+		t.Fatalf("app icon via proxy: %d bytes, %v", len(got), err)
+	}
+	if want := "cdn.jsdelivr.net:443 cdn.jsdelivr.net:443 raw.githubusercontent.com:443"; strings.Join(proxy.seen(), " ") != want || direct.Load() != 0 {
+		t.Fatalf("tunnels = %v direct = %d", proxy.seen(), direct.Load())
+	}
+	for name, want := range map[string]bool{
+		"app_proxmox-backup-server.png": true, "ui_1ec20a87-b6e0-74f4-6a7b-b85bd507200e.png": true, "2_4456.png": true,
+		"app_Bad.png": false, "ui_x.png": false, "custom": false, "app_x.txt": false,
+	} {
+		if isProxyCacheFile(name) != want {
+			t.Errorf("isProxyCacheFile(%q) = %v", name, !want)
+		}
 	}
 }

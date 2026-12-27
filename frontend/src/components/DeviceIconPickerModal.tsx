@@ -260,7 +260,7 @@ export function DeviceIconPickerModal({ device, onClose, onSaved }: DeviceIconPi
             <div className="flex items-center justify-center w-10 h-10 shrink-0">
               <DeviceIcon
                 iconUrl={previewUrl}
-                alt={device.name}
+                alt=""
                 size={38}
                 fallback={<FallbackIcon size={20} style={{ color: "var(--text-secondary)" }} />}
               />
@@ -597,7 +597,7 @@ export function DeviceIconPickerModal({ device, onClose, onSaved }: DeviceIconPi
                           </span>
                         )}
                         <div className="h-11 flex items-center justify-center">
-                          <DeviceIcon iconUrl={item.icon_url} alt={item.name} size={40} />
+                          <DeviceIcon iconUrl={item.icon_url} alt="" size={40} />
                         </div>
                         <div className="w-full min-w-0">
                           <div className="text-[11.5px] font-medium truncate" style={{ color: "var(--text-primary)" }}>

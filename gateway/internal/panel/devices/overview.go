@@ -144,13 +144,13 @@ func (c *Center) rows(items []any, containers, policy M, boosts []DeviceBoost, n
 			IconURL:    s.IconURL(ip),
 			IconCustom: s.HasCustomIcon(ip),
 			MAC:        strings.ToLower(api.Or(api.S(v, "mac"), api.S(ik, "mac"), api.S(ow, "mac"))),
-			Alias:    api.Or(api.S(s.aliases[ip], "alias"), api.S(v, "name"), api.S(ik, "name"), api.S(ow, "name")),
-			Hostname: api.Or(api.S(v, "hostname"), api.S(ik, "hostname"), api.S(ow, "hostname")),
-			Vendor:   api.Or(api.S(v, "vendor"), api.S(v, "oui"), api.S(ik, "vendor")),
-			Network:  api.Or(api.S(v, "network"), api.S(ik, "network"), api.S(ow, "network")),
-			VLAN:     vlan,
-			Wired:    wired,
-			Online:   v["online"] == true || (ik["online"] == true && s.ikuaiOnlineFresh(now)) || (ow["online"] == true && s.openwrtOnlineFresh(now)),
+			Alias:      api.Or(api.S(s.aliases[ip], "alias"), api.S(v, "name"), api.S(ik, "name"), api.S(ow, "name")),
+			Hostname:   api.Or(api.S(v, "hostname"), api.S(ik, "hostname"), api.S(ow, "hostname")),
+			Vendor:     api.Or(api.S(v, "vendor"), api.S(v, "oui"), api.S(ik, "vendor")),
+			Network:    api.Or(api.S(v, "network"), api.S(ik, "network"), api.S(ow, "network")),
+			VLAN:       vlan,
+			Wired:      wired,
+			Online:     v["online"] == true || (ik["online"] == true && s.ikuaiOnlineFresh(now)) || (ow["online"] == true && s.openwrtOnlineFresh(now)),
 		}
 		byIP[ip] = d
 		return d

@@ -99,6 +99,8 @@ func New(s *api.State) *DeviceRegistry {
 		openwrtClients: map[string]M{},
 	}
 	d.icons.fetcher.proxyFunc = d.iconProxy
+	d.icons.customImportClient = newCustomImportClient(d.iconProxy)
+	d.catalog.fetcher.proxyFunc = d.iconProxy
 	d.iconOverrides = d.loadIconOverrides()
 	var data M
 	if file, err := store.OpenFile(s.DataDir, aliasesFile); err == nil {

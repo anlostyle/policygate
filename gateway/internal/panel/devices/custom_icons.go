@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -22,13 +23,15 @@ import (
 
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/auth"
+	"policygate/gateway/internal/panel/fetchproxy"
 )
 
 const (
 	maxCustomIconBytes      = 1024 * 1024 // 1 MiB
 	maxCustomIconUploadBody = 1536 * 1024 // 1.5 MiB multipart envelope cap
-	customIconImportTimeout = 10 * time.Second
+	customIconImportTimeout = 15 * time.Second
 	maxCustomIconRedirects  = 3
+	maxCustomIconFiles      = 256
 	customIconDirName       = "custom"
 	customIconSVGCSP        = "default-src 'none'; sandbox"
 )
@@ -36,6 +39,7 @@ const (
 var (
 	errCustomIconTooLarge      = errors.New("图片体积超过 1 MB 上限")
 	errCustomIconUnsupported   = errors.New("不支持的图片格式或文件已损坏，仅支持 PNG/WebP/JPEG/GIF/ICO/SVG")
+	errCustomIconLimit         = errors.New("自定义图标已达 256 个上限，请先删除不再使用的图标")
 	errCustomIconUnsafeSVG     = errors.New("SVG 包含不安全的脚本、外部对象或事件属性，已拒绝导入")
 	errCustomIconBlockedTarget = errors.New("已拦截不安全的目标地址（回环、链路本地或元数据地址不允许访问）")
 	errCustomIconTooManyRedirs = errors.New("图片链接重定向次数过多")
@@ -126,7 +130,10 @@ func detectAndValidateCustomIcon(data []byte) (string, error) {
 		return "", errCustomIconTooLarge
 	}
 	switch {
-	case len(data) >= len(pngMagic) && bytes.HasPrefix(data, pngMagic):
+	case bytes.HasPrefix(data, pngMagic):
+		if !validIconPNG(data) {
+			return "", errCustomIconUnsupported
+		}
 		return "png", nil
 	case len(data) >= 12 && bytes.Equal(data[0:4], []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP")):
 		return "webp", nil
@@ -144,30 +151,25 @@ func detectAndValidateCustomIcon(data []byte) (string, error) {
 	}
 }
 
-// isAllowedCustomImportIP allows public global unicast IPs as well as home LAN private IPs
-// (RFC1918, CGNAT 100.64.0.0/10, IPv6 ULA fc00::/7), while strictly blocking loopback,
-// unspecified, link-local / cloud metadata (169.254.0.0/16, fe80::/10), and multicast/broadcast.
-func isAllowedCustomImportIP(addr netip.Addr) bool {
+// Cloud metadata services that live inside otherwise allowed private ranges.
+var customImportMetadataIPs = []netip.Addr{
+	netip.MustParseAddr("100.100.100.200"),
+	netip.MustParseAddr("fd00:ec2::254"),
+}
+
+// isPrivateImportIP matches home LAN and overlay network addresses:
+// RFC1918, CGNAT 100.64.0.0/10 and IPv6 ULA fc00::/7.
+func isPrivateImportIP(addr netip.Addr) bool {
 	addr = addr.Unmap()
-	if !addr.IsValid() || addr.IsLoopback() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() {
-		return false
-	}
-	if addr.Is4() {
-		if in(addr, "0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4", "192.0.0.0/24", "192.0.2.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24") {
-			return false
-		}
-		if addr.IsPrivate() || in(addr, "100.64.0.0/10") {
-			return true
-		}
-		return isPublicIconIP(addr)
-	}
-	if in(addr, "fe80::/10", "ff00::/8", "2001:db8::/32") {
-		return false
-	}
-	if in(addr, "fc00::/7") {
-		return true
-	}
-	return isPublicIconIP(addr)
+	return addr.IsValid() && addr.Zone() == "" && !slices.Contains(customImportMetadataIPs, addr) &&
+		(addr.IsPrivate() || in(addr, "100.64.0.0/10"))
+}
+
+// isAllowedCustomImportIP allows public global unicast and private LAN addresses.
+// Loopback, unspecified, link-local, cloud metadata, multicast and reserved
+// addresses are always refused.
+func isAllowedCustomImportIP(addr netip.Addr) bool {
+	return isPrivateImportIP(addr) || isPublicIconIP(addr)
 }
 
 func validateCustomImportURL(raw string) (*url.URL, error) {
@@ -192,41 +194,78 @@ func validateCustomImportURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-func newSafeCustomImportClient() *http.Client {
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
-	tr := &http.Transport{
-		DisableKeepAlives: true,
+// customImportTransport validates the resolved addresses of every request,
+// including redirect hops, and then connects only to those exact addresses.
+// Purely public targets use the fetch proxy when one is configured; a target
+// with any private address is always dialed directly.
+type customImportTransport struct {
+	proxyFunc func() string
+	lookup    func(ctx context.Context, network, host string) ([]netip.Addr, error)
+	dial      func(ctx context.Context, network, addr string) (net.Conn, error)
+	tlsConfig *tls.Config // tests only
+}
+
+func (t *customImportTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	ips, err := t.lookup(r.Context(), "ip", r.URL.Hostname())
+	if err != nil {
+		return nil, err
+	}
+	public := true
+	for _, ip := range ips {
+		if !isAllowedCustomImportIP(ip) {
+			return nil, errCustomIconBlockedTarget
+		}
+		public = public && !isPrivateImportIP(ip)
+	}
+	if len(ips) == 0 {
+		return nil, errCustomIconBlockedTarget
+	}
+	// Prefer IPv4: the proxy's exit may have no IPv6 route.
+	slices.SortStableFunc(ips, func(a, b netip.Addr) int { return a.Unmap().BitLen() - b.Unmap().BitLen() })
+	via := ""
+	if public && t.proxyFunc != nil {
+		if raw := strings.TrimSpace(t.proxyFunc()); validIconProxy(raw) {
+			via = raw
+		}
+	}
+	return (&http.Transport{
+		DisableKeepAlives:   true,
+		TLSClientConfig:     t.tlsConfig,
+		TLSHandshakeTimeout: 5 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
+			_, port, err := net.SplitHostPort(addr)
 			if err != nil {
 				return nil, err
 			}
-			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-			if err != nil {
-				return nil, err
-			}
-			var lastErr error
-			allowedCount := 0
-			for _, ip := range ips {
-				if !isAllowedCustomImportIP(ip) {
-					continue
-				}
-				allowedCount++
-				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-				if dialErr == nil {
+			if via != "" {
+				// The proxy gets a checked literal address, so its own DNS
+				// cannot turn a public name into a private target.
+				proxyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				conn, err := fetchproxy.Dial(proxyCtx, net.JoinHostPort(ips[0].Unmap().String(), port), via)
+				cancel()
+				if err == nil {
 					return conn, nil
 				}
-				lastErr = dialErr
 			}
-			if allowedCount == 0 {
-				return nil, errCustomIconBlockedTarget
+			for _, ip := range ips {
+				var conn net.Conn
+				if conn, err = t.dial(ctx, network, net.JoinHostPort(ip.Unmap().String(), port)); err == nil {
+					return conn, nil
+				}
 			}
-			return nil, lastErr
+			return nil, err
 		},
-	}
+	}).RoundTrip(r)
+}
+
+func newCustomImportClient(proxyFunc func() string) *http.Client {
 	return &http.Client{
-		Timeout:   customIconImportTimeout,
-		Transport: tr,
+		Timeout: customIconImportTimeout,
+		Transport: &customImportTransport{
+			proxyFunc: proxyFunc,
+			lookup:    net.DefaultResolver.LookupNetIP,
+			dial:      (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= maxCustomIconRedirects {
 				return errCustomIconTooManyRedirs
@@ -277,6 +316,31 @@ func writePrivateFileAtomic(dir, targetPath string, data []byte) error {
 	return nil
 }
 
+func countCustomIconFiles(dir string) int {
+	entries, _ := os.ReadDir(dir)
+	n := 0
+	for _, entry := range entries {
+		if _, _, ok := validCustomIconFile(entry.Name()); ok {
+			n++
+		}
+	}
+	return n
+}
+
+// customIconSaveFailure maps a SaveCustomIcon error to a response, hiding
+// internal errors such as file paths.
+func customIconSaveFailure(err error) (int, error) {
+	switch {
+	case errors.Is(err, errCustomIconTooLarge):
+		return http.StatusRequestEntityTooLarge, err
+	case errors.Is(err, errCustomIconUnsupported), errors.Is(err, errCustomIconUnsafeSVG):
+		return http.StatusBadRequest, err
+	case errors.Is(err, errCustomIconLimit):
+		return http.StatusConflict, err
+	}
+	return http.StatusInternalServerError, errors.New("保存自定义图标失败")
+}
+
 // SaveCustomIcon validates image content by magic bytes / SVG safety rules and writes it
 // content-addressed under <IconCache.dir>/custom/<sha256[:32]>.<ext> (0700/0600 atomic).
 func (c *IconCache) SaveCustomIcon(data []byte) (fileName, iconURL, format string, size int, err error) {
@@ -288,6 +352,12 @@ func (c *IconCache) SaveCustomIcon(data []byte) (fileName, iconURL, format strin
 	fileName = hex.EncodeToString(sum[:16]) + "." + ext
 	dir := c.customDir()
 	targetPath := filepath.Join(dir, fileName)
+	c.customMu.Lock()
+	defer c.customMu.Unlock()
+	// Re-importing identical content reuses its file and needs no free slot.
+	if _, statErr := os.Lstat(targetPath); statErr != nil && countCustomIconFiles(dir) >= maxCustomIconFiles {
+		return "", "", "", 0, errCustomIconLimit
+	}
 	if err := writePrivateFileAtomic(dir, targetPath, data); err != nil {
 		return "", "", "", 0, err
 	}
@@ -301,17 +371,13 @@ func (c *IconCache) ImportCustomIconURL(ctx context.Context, rawURL string) (fil
 	if err != nil {
 		return "", "", "", 0, http.StatusBadRequest, err
 	}
-	client := c.customImportClient
-	if client == nil {
-		client = newSafeCustomImportClient()
-	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return "", "", "", 0, http.StatusBadRequest, errors.New("图片链接格式无效")
 	}
 	req.Header.Set("Accept", "image/png,image/webp,image/jpeg,image/gif,image/x-icon,image/svg+xml,image/*;q=0.8")
 	req.Header.Set("User-Agent", "PolicyGate-IconImporter/1.0")
-	resp, err := client.Do(req)
+	resp, err := c.customImportClient.Do(req)
 	if err != nil {
 		if errors.Is(err, errCustomIconBlockedTarget) {
 			return "", "", "", 0, http.StatusBadRequest, errCustomIconBlockedTarget
@@ -334,13 +400,8 @@ func (c *IconCache) ImportCustomIconURL(ctx context.Context, rawURL string) (fil
 	}
 	fileName, iconURL, format, size, err = c.SaveCustomIcon(data)
 	if err != nil {
-		if errors.Is(err, errCustomIconTooLarge) {
-			return "", "", "", 0, http.StatusRequestEntityTooLarge, err
-		}
-		if errors.Is(err, errCustomIconUnsupported) || errors.Is(err, errCustomIconUnsafeSVG) {
-			return "", "", "", 0, http.StatusBadRequest, err
-		}
-		return "", "", "", 0, http.StatusInternalServerError, errors.New("保存自定义图标失败")
+		status, err = customIconSaveFailure(err)
+		return "", "", "", 0, status, err
 	}
 	return fileName, iconURL, format, size, http.StatusOK, nil
 }
@@ -472,16 +533,8 @@ func (d *DeviceRegistry) handleUploadCustomIcon(w http.ResponseWriter, r *http.R
 	}
 	fileName, iconURL, format, size, err := d.icons.SaveCustomIcon(data)
 	if err != nil {
-		status := http.StatusInternalServerError
-		msg := "保存自定义图标失败"
-		if errors.Is(err, errCustomIconTooLarge) {
-			status = http.StatusRequestEntityTooLarge
-			msg = err.Error()
-		} else if errors.Is(err, errCustomIconUnsupported) || errors.Is(err, errCustomIconUnsafeSVG) {
-			status = http.StatusBadRequest
-			msg = err.Error()
-		}
-		auth.WriteJSON(w, status, map[string]string{"detail": msg})
+		status, err := customIconSaveFailure(err)
+		auth.WriteJSON(w, status, map[string]string{"detail": err.Error()})
 		return
 	}
 	auth.WriteJSON(w, http.StatusOK, map[string]any{

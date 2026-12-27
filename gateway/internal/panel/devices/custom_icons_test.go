@@ -2,8 +2,13 @@ package devices
 
 import (
 	"bytes"
+	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -57,6 +62,9 @@ func TestCustomImportIPPolicy(t *testing.T) {
 		"224.0.0.1",
 		"255.255.255.255",
 		"ff02::1",
+		"100.100.100.200",
+		"fd00:ec2::254",
+		"::ffff:127.0.0.1",
 	}
 	for _, raw := range blocked {
 		if isAllowedCustomImportIP(netip.MustParseAddr(raw)) {
@@ -90,6 +98,13 @@ func TestCustomIconMagicDetectionAndSVGSafety(t *testing.T) {
 	for _, payload := range maliciousSVGs {
 		if got, err := detectAndValidateCustomIcon([]byte(payload)); err == nil {
 			t.Fatalf("malicious SVG unexpectedly accepted as %q: %s", got, payload)
+		}
+	}
+
+	// A PNG signature alone is not an image, nor is one with absurd dimensions.
+	for _, data := range [][]byte{append(append([]byte(nil), pngMagic...), "junk"...), pngWithSize(maxIconDimension+1, 1)} {
+		if got, err := detectAndValidateCustomIcon(data); err != errCustomIconUnsupported {
+			t.Fatalf("malformed png = (%q, %v)", got, err)
 		}
 	}
 
@@ -170,7 +185,7 @@ func TestCustomIconImportUploadServeAndSecurity(t *testing.T) {
 
 	// 2. Swap in test client that allows upstream.URL while keeping redirect/SSRF checks to verify full import flow.
 	testImportClient := upstream.Client()
-	realCheck := newSafeCustomImportClient().CheckRedirect
+	realCheck := newCustomImportClient(nil).CheckRedirect
 	testImportClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if err := realCheck(req, via); err != nil {
 			return err
@@ -343,5 +358,115 @@ func TestCustomIconImportUploadServeAndSecurity(t *testing.T) {
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("unauthenticated %s %s status = %d, want 401", tc.method, tc.path, rec.Code)
 		}
+	}
+}
+
+func TestCustomImportRoutesPublicViaProxyAndPrivateDirect(t *testing.T) {
+	icon := minimalPNG()
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/to-lan":
+			http.Redirect(w, r, "https://lan.example.test/icon.png", http.StatusFound)
+		case "/to-loopback":
+			http.Redirect(w, r, "https://loopback.example.test/icon.png", http.StatusFound)
+		default:
+			_, _ = w.Write(icon)
+		}
+	}))
+	defer origin.Close()
+	proxy := newConnectProxy(t, origin)
+	hosts := map[string][]string{
+		"public.example.test":   {"2606:4700:4700::1111", "1.1.1.1"},
+		"lan.example.test":      {"192.168.1.20"},
+		"overlay.example.test":  {"100.64.0.12"},
+		"ula.example.test":      {"fd00::1"},
+		"mixed.example.test":    {"1.1.1.1", "192.168.1.20"},
+		"loopback.example.test": {"127.0.0.1"},
+		"rebind.example.test":   {"1.1.1.1", "127.0.0.1"},
+		"metadata.example.test": {"169.254.169.254"},
+	}
+	var direct []string
+	directErr := false
+	client := newCustomImportClient(func() string { return proxy.URL })
+	tr := client.Transport.(*customImportTransport)
+	tr.tlsConfig = &tls.Config{InsecureSkipVerify: true}
+	tr.lookup = func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		var out []netip.Addr
+		for _, raw := range hosts[host] {
+			out = append(out, netip.MustParseAddr(raw))
+		}
+		return out, nil
+	}
+	tr.dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		direct = append(direct, addr)
+		if directErr {
+			return nil, errors.New("unreachable")
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, origin.Listener.Addr().String())
+	}
+	ic := NewIconCache(t.TempDir())
+	ic.customImportClient = client
+
+	for _, tc := range []struct {
+		name, url      string
+		status         int
+		proxied, dials string
+	}{
+		{"public uses proxy with literal address", "https://public.example.test/icon.png", 200, "1.1.1.1:443", ""},
+		{"lan stays direct", "https://lan.example.test/icon.png", 200, "", "192.168.1.20:443"},
+		{"overlay stays direct", "https://overlay.example.test/icon.png", 200, "", "100.64.0.12:443"},
+		{"ula stays direct", "https://ula.example.test/icon.png", 200, "", "[fd00::1]:443"},
+		{"any private address stays direct", "https://mixed.example.test/icon.png", 200, "", "1.1.1.1:443"},
+		{"redirect is routed per hop", "https://public.example.test/to-lan", 200, "1.1.1.1:443", "192.168.1.20:443"},
+		{"redirect to loopback", "https://public.example.test/to-loopback", 400, "1.1.1.1:443", ""},
+		{"loopback name", "https://loopback.example.test/icon.png", 400, "", ""},
+		{"partly loopback name", "https://rebind.example.test/icon.png", 400, "", ""},
+		{"metadata name", "https://metadata.example.test/icon.png", 400, "", ""},
+		{"no address", "https://missing.example.test/icon.png", 400, "", ""},
+	} {
+		direct = nil
+		before := len(proxy.seen())
+		_, _, _, _, status, err := ic.ImportCustomIconURL(context.Background(), tc.url)
+		if got := strings.Join(proxy.seen()[before:], " "); status != tc.status || got != tc.proxied || strings.Join(direct, " ") != tc.dials {
+			t.Errorf("%s: status=%d err=%v proxied=%q direct=%v", tc.name, status, err, got, direct)
+		}
+	}
+
+	// A dead proxy falls back to a direct dial of the same checked address.
+	proxy.Close()
+	direct = nil
+	if _, _, _, _, status, err := ic.ImportCustomIconURL(context.Background(), "https://public.example.test/icon.png"); status != 200 || strings.Join(direct, " ") != "1.1.1.1:443" {
+		t.Errorf("fallback: status=%d err=%v direct=%v", status, err, direct)
+	}
+	directErr = true
+	_, _, _, _, status, err := ic.ImportCustomIconURL(context.Background(), "https://public.example.test/icon.png")
+	if status != http.StatusBadGateway || err == nil || strings.Contains(err.Error(), "127.0.0.1") {
+		t.Errorf("unreachable: status=%d err=%v", status, err)
+	}
+}
+
+func TestCustomIconFileCountLimit(t *testing.T) {
+	ic := NewIconCache(t.TempDir())
+	first := sampleImages()["svg"]
+	if _, _, _, _, err := ic.SaveCustomIcon(first); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < maxCustomIconFiles; i++ {
+		if err := os.WriteFile(filepath.Join(ic.customDir(), fmt.Sprintf("%032x.png", i)), minimalPNG(), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, _, _, _, err := ic.SaveCustomIcon(minimalPNG())
+	if status, _ := customIconSaveFailure(err); err != errCustomIconLimit || status != http.StatusConflict {
+		t.Fatalf("over limit: %v (%d)", err, status)
+	}
+	if _, _, _, _, err := ic.SaveCustomIcon(first); err != nil {
+		t.Fatalf("re-import at the limit: %v", err)
+	}
+	if err := os.Remove(filepath.Join(ic.customDir(), fmt.Sprintf("%032x.png", 1))); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err := ic.SaveCustomIcon(minimalPNG()); err != nil {
+		t.Fatalf("after freeing a slot: %v", err)
 	}
 }

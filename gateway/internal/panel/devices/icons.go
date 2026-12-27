@@ -266,6 +266,7 @@ type IconCache struct {
 	sem                chan struct{}
 	onWait             func() // tests only: a caller is about to wait for an in-flight fetch
 	writeMu            sync.Mutex
+	customMu           sync.Mutex
 	mu                 sync.Mutex
 	inflight           map[string]*iconCall
 	neg                map[string]iconFailure
@@ -277,7 +278,7 @@ func NewIconCache(dir string) *IconCache {
 		baseURL:            defaultIconCDNBase,
 		appBaseURL:         defaultAppIconCDNBase,
 		fetcher:            iconFetcher{direct: newSafePublicClient(iconFetchTimeout), timeout: iconFetchTimeout},
-		customImportClient: newSafeCustomImportClient(),
+		customImportClient: newCustomImportClient(nil),
 		now:                time.Now,
 		maxFiles:           maxIconCacheFiles,
 		maxBytes:           maxIconCacheBytes,

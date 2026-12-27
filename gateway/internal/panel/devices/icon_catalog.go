@@ -26,7 +26,8 @@ const (
 	defaultDashboardIconsMetaURL = "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/metadata.json"
 	iconCatalogCacheTTL          = 24 * time.Hour
 	iconCatalogFailCooldown      = 60 * time.Second
-	iconCatalogFetchTimeout      = 15 * time.Second
+	iconCatalogFetchTimeout      = 15 * time.Second // one attempt
+	iconCatalogFetchBudget       = 25 * time.Second // proxy attempt plus direct fallback
 	maxCatalogResponseBytes      = 16 * 1024 * 1024
 	defaultCatalogLimit          = 48
 	maxCatalogLimit              = 100
@@ -78,7 +79,7 @@ type IconCatalog struct {
 	unifiEnvPath string
 	appMetaURL   string
 	uiPublicURL  string
-	publicClient *http.Client
+	fetcher      iconFetcher
 	ttl          time.Duration
 	failCooldown time.Duration
 	now          func() time.Time
@@ -93,7 +94,7 @@ func NewIconCatalog(dir, unifiEnvPath string) *IconCatalog {
 		unifiEnvPath: unifiEnvPath,
 		appMetaURL:   defaultDashboardIconsMetaURL,
 		uiPublicURL:  defaultUIPublicCatalogURL,
-		publicClient: newSafePublicClient(iconCatalogFetchTimeout),
+		fetcher:      iconFetcher{direct: newSafePublicClient(iconCatalogFetchTimeout), timeout: iconCatalogFetchTimeout},
 		ttl:          iconCatalogCacheTTL,
 		failCooldown: iconCatalogFailCooldown,
 		now:          time.Now,
@@ -228,22 +229,12 @@ func (c *IconCatalog) writeDisk(source string, fetchedAt time.Time, items []disk
 }
 
 func (c *IconCatalog) fetchPublicBody(ctx context.Context, target string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	data, status, err := c.fetcher.get(ctx, target, "application/json", maxCatalogResponseBytes)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Accept", "application/json")
-	resp, err := c.publicClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	if status != http.StatusOK {
 		return nil, errors.New("catalog upstream returned non-200")
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxCatalogResponseBytes+1))
-	if err != nil || len(data) > maxCatalogResponseBytes {
-		return nil, errors.New("catalog payload too large")
 	}
 	return data, nil
 }
@@ -562,7 +553,7 @@ func (c *IconCatalog) ensureSource(ctx context.Context, source string) ([]IconCa
 	c.mu.Unlock()
 
 	go func() {
-		fetchCtx, cancel := context.WithTimeout(context.Background(), iconCatalogFetchTimeout)
+		fetchCtx, cancel := context.WithTimeout(context.Background(), iconCatalogFetchBudget)
 		defer cancel()
 		var parsed []diskCatalogItem
 		var err error
