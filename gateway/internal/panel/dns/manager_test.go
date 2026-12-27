@@ -169,3 +169,79 @@ func TestAutoDNSProviderSummary(t *testing.T) {
 		t.Fatalf("failed probe replaced last successful observation with %q", got)
 	}
 }
+
+func TestDNSQuerylogAndTopClientsIncludeDeviceIconURL(t *testing.T) {
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/dns/status":
+			_ = json.NewEncoder(w).Encode(api.M{"enabled": true, "running": true})
+		case "/v1/dns/querylog":
+			_ = json.NewEncoder(w).Encode(api.M{
+				"total": 1,
+				"items": []api.M{{
+					"time":     "2026-12-27T01:00:00Z",
+					"client":   "10.0.0.81",
+					"question": api.M{"name": "sonos.com", "type": "A"},
+					"status":   "forwarded",
+					"reason":   "Processed",
+					"cached":   false,
+					"answer":   []any{},
+				}},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer gw.Close()
+
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Settings{
+		DataDir: st.DataDir, SecretsDir: st.SecretsDir,
+		Runtime: config.Runtime{
+			DNSProvider:     "builtin",
+			GatewayDriver:   "native_agent",
+			GatewayCtlURL:   gw.URL,
+			GatewayCtlToken: "test-token",
+		},
+	}
+	state := &api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)}
+	mgr := &Manager{
+		Manager: &gwdriver.Manager{State: state},
+		DeviceLookup: func() (func(string) (string, string), func(string) string) {
+			return func(ip string) (string, string) {
+					if ip == "10.0.0.81" {
+						return "Sonos Arc Ultra", "manual"
+					}
+					return ip, "ip"
+				}, func(ip string) string {
+					if ip == "10.0.0.81" {
+						return "/api/devices/icon/4456"
+					}
+					return ""
+				}
+		},
+	}
+	mux := http.NewServeMux()
+	mgr.Register(mux)
+
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/dns/querylog?limit=10", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("querylog status = %d body = %s", w.Code, w.Body.String())
+	}
+	var out api.M
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	items := api.Arr(out["items"])
+	if len(items) != 1 {
+		t.Fatalf("items = %v", items)
+	}
+	row := api.Obj(items[0])
+	if api.S(row, "device_name") != "Sonos Arc Ultra" || api.S(row, "device_source") != "manual" || api.S(row, "device_icon_url") != "/api/devices/icon/4456" {
+		t.Fatalf("unexpected row: %v", row)
+	}
+}

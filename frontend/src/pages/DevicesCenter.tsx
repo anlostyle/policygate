@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, ArrowDown, ArrowUp, Box, Clock3, MonitorSmartphone, Pin, Plus, RefreshCw, Search, Zap } from "lucide-react";
 import { api } from "../api/client";
 import { DeviceBoostModal } from "../components/DeviceBoostModal";
+import { DeviceIcon } from "../components/DeviceIcon";
 import { useToast } from "../components/ToastProvider";
 import { countdown, routeBadge, visibleDevices, type BoostRequest, type Device,
   type DeviceFilter, type DeviceOverview, type DeviceSort } from "../utils/deviceCenter";
@@ -23,7 +24,13 @@ function Identity({ device: d }: { device: Device }) {
   return (
     <div className="device-identity flex gap-2 items-center min-w-0">
       <span className="device-icon">
-        <Icon size={17} />
+        <DeviceIcon
+          iconUrl={d.kind === "container" ? undefined : d.device_icon_url}
+          alt={d.name}
+          size={28}
+          framed={false}
+          fallback={<Icon size={17} />}
+        />
         <i data-online={d.online} title={d.online ? "在线" : "空闲"} />
       </span>
       <div className="min-w-0">

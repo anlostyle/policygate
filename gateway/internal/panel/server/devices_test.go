@@ -49,6 +49,21 @@ func TestDeviceCenterAuthAndOffline(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(st.SecretsDir, "device_boosts.json")); !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
+
+	// Device icon proxy requires auth when AdminToken is configured, and rejects invalid IDs with 400.
+	unauthIcon := httptest.NewRequest("GET", "/api/devices/icon/4456", nil)
+	wIcon := httptest.NewRecorder()
+	p.ServeHTTP(wIcon, unauthIcon)
+	if wIcon.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated icon status = %d, want 401", wIcon.Code)
+	}
+	badIcon := httptest.NewRequest("GET", "/api/devices/icon/abc", nil)
+	badIcon.Header.Set("X-Admin-Token", cfg.AdminToken)
+	wBad := httptest.NewRecorder()
+	p.ServeHTTP(wBad, badIcon)
+	if wBad.Code != http.StatusBadRequest {
+		t.Fatalf("invalid icon id status = %d, want 400", wBad.Code)
+	}
 }
 
 func TestBootRevertsExpiredDeviceBoost(t *testing.T) {

@@ -41,10 +41,11 @@
   place-items: center;
   position: relative;
   flex-shrink: 0;
-  width: 32px;
-  height: 32px;
+  width: 34px;
+  height: 34px;
   border-radius: 10px;
-  background: var(--surface-2);
+  background: var(--device-icon-bg);
+  border: 1px solid var(--device-icon-border);
   color: var(--text-secondary);
 }
 .device-icon i {
