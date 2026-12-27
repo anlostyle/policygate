@@ -94,7 +94,11 @@ func dialPublic(ctx context.Context, network, addr string) (net.Conn, error) {
 }
 
 func newSafePublicClient(timeout time.Duration) *http.Client {
-	return iconHostClient(timeout, &http.Transport{DisableKeepAlives: true, DialContext: dialPublic})
+	return iconHostClient(timeout, &http.Transport{
+		DisableKeepAlives:      true,
+		MaxResponseHeaderBytes: 64 << 10,
+		DialContext:            dialPublic,
+	})
 }
 
 func validIconProxy(via string) bool {
@@ -113,8 +117,9 @@ func validIconProxy(via string) bool {
 // resolves the host. The fixed host list and TLS verification still apply.
 func newProxyIconClient(via string, timeout time.Duration, tlsConfig *tls.Config) *http.Client {
 	return iconHostClient(timeout, &http.Transport{
-		DisableKeepAlives: true,
-		TLSClientConfig:   tlsConfig,
+		DisableKeepAlives:      true,
+		MaxResponseHeaderBytes: 64 << 10,
+		TLSClientConfig:        tlsConfig,
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			return fetchproxy.Dial(ctx, addr, via)
 		},

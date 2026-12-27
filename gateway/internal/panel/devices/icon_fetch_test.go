@@ -50,12 +50,14 @@ func newConnectProxy(t *testing.T, origin *httptest.Server) *connectProxy {
 			return
 		}
 		defer up.Close()
-		w.WriteHeader(http.StatusOK)
 		conn, buf, err := w.(http.Hijacker).Hijack()
 		if err != nil {
 			return
 		}
 		defer conn.Close()
+		if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			return
+		}
 		go func() { _, _ = io.Copy(up, buf); _ = up.Close() }()
 		_, _ = io.Copy(conn, up)
 	}))
